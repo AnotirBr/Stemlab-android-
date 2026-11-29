@@ -5,6 +5,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.annotation.SuppressLint
 import android.util.Half
 import com.anotir.stemlab.dsp.SeparationConfig
 import com.anotir.stemlab.dsp.StemEstimator
@@ -41,6 +42,8 @@ class OnnxStemEstimator(
         ByteBuffer.allocateDirect(config.modelInputSize * 2).order(ByteOrder.nativeOrder()).asShortBuffer() else null
     private val output = FloatArray(config.modelInputSize)
 
+    // Half bits are stored raw in a ShortBuffer on purpose: that is ORT's FLOAT16 wire format.
+    @SuppressLint("HalfFloat")
     override fun estimate(magnitude: FloatArray): FloatArray {
         val tensor = if (halfInput != null) {
             halfInput.clear()
