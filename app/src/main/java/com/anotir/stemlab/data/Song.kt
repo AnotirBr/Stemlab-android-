@@ -1,0 +1,75 @@
+package com.anotir.stemlab.data
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Insert
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.TypeConverter
+import androidx.room.TypeConverters
+import kotlinx.coroutines.flow.Flow
+
+enum class SongStatus { QUEUED, PROCESSING, READY, FAILED }
+
+@Entity(tableName = "songs")
+data class Song(
+    @PrimaryKey val id: String,
+    val title: String,
+    val createdAt: Long,
+    val status: SongStatus,
+    val stage: String? = null,
+    val progress: Float = 0f,
+    val durationMs: Long = 0L,
+    val error: String? = null,
+    val processingMs: Long = 0L,
+)
+
+class Converters {
+    @TypeConverter fun fromStatus(s: SongStatus): String = s.name
+    @TypeConverter fun toStatus(s: String): SongStatus = SongStatus.valueOf(s)
+}
+
+@Dao
+interface SongDao {
+    @Query("SELECT * FROM songs ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<Song>>
+
+    @Query("SELECT * FROM songs WHERE id = :id")
+    fun observe(id: String): Flow<Song?>
+
+    @Query("SELECT * FROM songs WHERE id = :id")
+    suspend fun get(id: String): Song?
+
+    @Insert
+    suspend fun insert(song: Song)
+
+    @Query("UPDATE songs SET status = :status, stage = :stage, progress = :progress, error = :error WHERE id = :id")
+    suspend fun updateState(id: String, status: SongStatus, stage: String?, progress: Float, error: String?)
+
+    @Query("UPDATE songs SET durationMs = :durationMs WHERE id = :id")
+    suspend fun updateDuration(id: String, durationMs: Long)
+
+    @Query("UPDATE songs SET processingMs = :ms WHERE id = :id")
+    suspend fun updateProcessingTime(id: String, ms: Long)
+
+    @Query("UPDATE songs SET title = :title WHERE id = :id")
+    suspend fun rename(id: String, title: String)
+
+    @Query("DELETE FROM songs WHERE id = :id")
+    suspend fun delete(id: String)
+}
+
+@Database(entities = [Song::class], version = 1, exportSchema = true)
+@TypeConverters(Converters::class)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun songs(): SongDao
+
+    companion object {
+        fun create(context: Context) =
+            Room.databaseBuilder(context, AppDatabase::class.java, "stemlab.db").build()
+    }
+}

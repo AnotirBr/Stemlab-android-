@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Four bars of different heights, one per separated stem. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FF5C8A" android:pathData="M33,40h8a2,2 0,0 1,2 2v24a2,2 0,0 1,-2 2h-8a2,2 0,0 1,-2 -2v-24a2,2 0,0 1,2 -2z"/>
+    <path android:fillColor="#FFB020" android:pathData="M47,32h8a2,2 0,0 1,2 2v40a2,2 0,0 1,-2 2h-8a2,2 0,0 1,-2 -2v-40a2,2 0,0 1,2 -2z"/>
+    <path android:fillColor="#3DDC97" android:pathData="M61,44h8a2,2 0,0 1,2 2v16a2,2 0,0 1,-2 2h-8a2,2 0,0 1,-2 -2v-16a2,2 0,0 1,2 -2z"/>
+    <path android:fillColor="#5B8CFF" android:pathData="M75,38h4a2,2 0,0 1,2 2v28a2,2 0,0 1,-2 2h-4a2,2 0,0 1,-2 -2v-28a2,2 0,0 1,2 -2z"/>
+</vector>
