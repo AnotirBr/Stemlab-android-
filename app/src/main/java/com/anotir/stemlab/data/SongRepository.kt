@@ -8,6 +8,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.anotir.stemlab.separation.EngineType
 import com.anotir.stemlab.separation.Stem
 import com.anotir.stemlab.work.SeparationWorker
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +33,7 @@ class SongRepository(
     fun stemFile(id: String, stem: Stem) = File(songDir(id), stem.fileName)
 
     /** Copies the picked document into private storage and queues it for separation. */
-    suspend fun import(uri: Uri): String = withContext(Dispatchers.IO) {
+    suspend fun import(uri: Uri, engine: EngineType): String = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         val dir = songDir(id).apply { mkdirs() }
         val title = displayName(uri)?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "Música sem título"
@@ -45,12 +46,13 @@ class SongRepository(
             dir.deleteRecursively()
             throw e
         }
-        dao.insert(Song(id = id, title = title, createdAt = System.currentTimeMillis(), status = SongStatus.QUEUED, stage = "Na fila"))
+        dao.insert(Song(id = id, title = title, createdAt = System.currentTimeMillis(), status = SongStatus.QUEUED, stage = "Na fila", engine = engine.name))
         enqueue(id)
         id
     }
 
-    suspend fun retry(id: String) {
+    suspend fun retry(id: String, engine: EngineType? = null) {
+        if (engine != null) dao.setEngine(id, engine.name)
         dao.updateState(id, SongStatus.QUEUED, "Na fila", 0f, null)
         enqueue(id)
     }

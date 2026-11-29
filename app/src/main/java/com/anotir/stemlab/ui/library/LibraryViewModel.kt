@@ -1,42 +1,71 @@
 package com.anotir.stemlab.ui.library
 
+import android.app.ActivityManager
+import android.app.Application
+import android.content.Context
 import android.net.Uri
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
 import com.anotir.stemlab.appContainer
 import com.anotir.stemlab.data.Song
-import com.anotir.stemlab.data.SongRepository
+import com.anotir.stemlab.separation.EngineType
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-class LibraryViewModel(private val repository: SongRepository) : ViewModel() {
+class LibraryViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = application.appContainer.repository
+    private val prefs = application.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
     val songs: StateFlow<List<Song>?> =
         repository.songs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /** Phones with < ~4 GB RAM may not fit HT-Demucs; we still allow it but warn and default to FAST. */
+    val lowMemoryDevice: Boolean = run {
+        val info = ActivityManager.MemoryInfo()
+        application.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        info.totalMem < 3_800_000_000L
+    }
+
+    private val _pendingImport = MutableStateFlow<Uri?>(null)
+    /** A picked file waiting for the user to choose the separation quality. */
+    val pendingImport: StateFlow<Uri?> = _pendingImport.asStateFlow()
+
+    private val _preferredEngine = MutableStateFlow(
+        prefs.getString(KEY_ENGINE, null)?.let(EngineType::parse)
+            ?: if (lowMemoryDevice) EngineType.FAST else EngineType.HIGH_QUALITY,
+    )
+    val preferredEngine: StateFlow<EngineType> = _preferredEngine.asStateFlow()
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages
 
-    fun import(uri: Uri) = viewModelScope.launch {
-        runCatching { repository.import(uri) }
-            .onSuccess { _messages.emit("Música adicionada. A separação começou.") }
-            .onFailure { _messages.emit("Não foi possível importar: ${it.message}") }
+    fun onFilePicked(uri: Uri) { _pendingImport.value = uri }
+    fun cancelImport() { _pendingImport.value = null }
+
+    fun confirmImport(engine: EngineType) {
+        val uri = _pendingImport.value ?: return
+        _pendingImport.value = null
+        _preferredEngine.value = engine
+        prefs.edit().putString(KEY_ENGINE, engine.name).apply()
+        viewModelScope.launch {
+            runCatching { repository.import(uri, engine) }
+                .onSuccess { _messages.emit("Separação iniciada. Pode sair do app, avisamos quando terminar.") }
+                .onFailure { _messages.emit("Não foi possível importar: ${it.message}") }
+        }
     }
 
-    fun retry(id: String) = viewModelScope.launch { repository.retry(id) }
-    fun delete(id: String) = viewModelScope.launch { repository.delete(id) }
-    fun rename(id: String, title: String) = viewModelScope.launch { if (title.isNotBlank()) repository.rename(id, title) }
+    fun retry(id: String, engine: EngineType? = null) { viewModelScope.launch { repository.retry(id, engine) } }
+    fun delete(id: String) { viewModelScope.launch { repository.delete(id) } }
+    fun rename(id: String, title: String) { viewModelScope.launch { if (title.isNotBlank()) repository.rename(id, title) } }
 
-    companion object {
-        val Factory = viewModelFactory {
-            initializer { LibraryViewModel(this[APPLICATION_KEY]!!.appContainer.repository) }
-        }
+    private companion object {
+        const val KEY_ENGINE = "engine"
     }
 }

@@ -7,7 +7,9 @@ import androidx.lifecycle.viewModelScope
 import com.anotir.stemlab.appContainer
 import com.anotir.stemlab.dsp.WavReader
 import com.anotir.stemlab.player.MultitrackPlayer
+import com.anotir.stemlab.separation.EngineType
 import com.anotir.stemlab.separation.Stem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -27,32 +29,54 @@ data class TrackUi(
     val peaks: FloatArray = FloatArray(0),
 )
 
-enum class MixPreset(val label: String) {
-    ORIGINAL("Original"),
-    KARAOKE("Karaokê"),
-    ACAPELLA("Só voz"),
-    NO_DRUMS("Sem bateria"),
-    NO_BASS("Sem baixo"),
+/** One-tap mixes. "Sem X" presets are generated for every non-vocal stem the song has. */
+sealed class MixPreset(val label: String) {
+    data object Original : MixPreset("Original")
+    data object Karaoke : MixPreset("Karaokê")
+    data object Acapella : MixPreset("Só voz")
+    data class Without(val stem: Stem) : MixPreset("Sem ${stem.label.substringBefore('/').lowercase()}")
+
+    fun mutes(stem: Stem): Boolean = when (this) {
+        Original -> false
+        Karaoke -> stem == Stem.VOCALS
+        Acapella -> stem != Stem.VOCALS
+        is Without -> stem == this.stem
+    }
+
+    companion object {
+        fun forStems(stems: List<Stem>): List<MixPreset> =
+            listOf(Original, Karaoke, Acapella) + stems.filter { it != Stem.VOCALS }.map { Without(it) }
+    }
 }
 
 data class MixerUiState(
     val loading: Boolean = true,
     val error: String? = null,
+    val songId: String = "",
     val title: String = "",
-    val tracks: List<TrackUi> = Stem.entries.map { TrackUi(it) },
+    val engine: EngineType = EngineType.FAST,
+    val tracks: List<TrackUi> = emptyList(),
+    val masterPeaks: FloatArray = FloatArray(0),
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val player: MultitrackPlayer.State = MultitrackPlayer.State(),
     val exportProgress: Float? = null,
     val message: String? = null,
-)
+) {
+    val presets: List<MixPreset> get() = MixPreset.forStems(tracks.map { it.stem })
+
+    /** The preset the current mix corresponds to, if any (for chip highlighting). */
+    val activePreset: MixPreset?
+        get() = if (tracks.any { it.solo || it.volume != 1f }) null
+        else presets.firstOrNull { p -> tracks.all { it.muted == p.mutes(it.stem) } }
+}
 
 class MixerViewModel(application: Application, private val songId: String) : AndroidViewModel(application) {
 
     private val container = application.appContainer
     private var player: MultitrackPlayer? = null
 
-    private val _state = MutableStateFlow(MixerUiState())
+    private val _state = MutableStateFlow(MixerUiState(songId = songId))
     val state: StateFlow<MixerUiState> = _state.asStateFlow()
 
     private val _share = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
@@ -62,18 +86,22 @@ class MixerViewModel(application: Application, private val songId: String) : And
         viewModelScope.launch {
             try {
                 val song = container.repository.get(songId) ?: error("Música não encontrada")
+                val engine = EngineType.parse(song.engine)
+                val stems = engine.stems
                 val (p, peaks) = withContext(Dispatchers.IO) {
-                    val readers = Stem.entries.map { WavReader(container.repository.stemFile(songId, it)) }
+                    val readers = stems.map { WavReader(container.repository.stemFile(songId, it)) }
                     val peaks = readers.map { it.peaks(PEAK_BUCKETS) }
                     MultitrackPlayer(getApplication(), readers) to peaks
                 }
                 player = p
-                _state.update { s ->
-                    s.copy(
+                _state.update {
+                    it.copy(
                         loading = false,
                         title = song.title,
+                        engine = engine,
                         durationMs = p.durationMs,
-                        tracks = s.tracks.mapIndexed { i, t -> t.copy(peaks = peaks[i]) },
+                        tracks = stems.mapIndexed { i, stem -> TrackUi(stem, peaks = peaks[i]) },
+                        masterPeaks = FloatArray(PEAK_BUCKETS) { b -> peaks.maxOf { pk -> pk[b] } },
                     )
                 }
                 launch { p.state.collect { ps -> _state.update { it.copy(player = ps) } } }
@@ -81,6 +109,8 @@ class MixerViewModel(application: Application, private val songId: String) : And
                     _state.update { it.copy(positionMs = p.positionMs) }
                     delay(if (p.state.value.isPlaying) 33 else 200)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e.message ?: "Erro ao abrir as faixas") }
             }
@@ -99,44 +129,37 @@ class MixerViewModel(application: Application, private val songId: String) : And
     fun toggleSolo(stem: Stem) = editTrack(stem) { it.copy(solo = !it.solo) }
 
     fun applyPreset(preset: MixPreset) {
-        _state.update { s ->
-            s.copy(tracks = s.tracks.map { t ->
-                val muted = when (preset) {
-                    MixPreset.ORIGINAL -> false
-                    MixPreset.KARAOKE -> t.stem == Stem.VOCALS
-                    MixPreset.ACAPELLA -> t.stem != Stem.VOCALS
-                    MixPreset.NO_DRUMS -> t.stem == Stem.DRUMS
-                    MixPreset.NO_BASS -> t.stem == Stem.BASS
-                }
-                t.copy(muted = muted, solo = false, volume = 1f)
-            })
-        }
+        _state.update { s -> s.copy(tracks = s.tracks.map { it.copy(muted = preset.mutes(it.stem), solo = false, volume = 1f) }) }
         pushGains()
     }
 
-    fun exportMix() { viewModelScope.launch {
-        val s = _state.value
-        val label = describeMix(s.tracks)
-        _state.update { it.copy(exportProgress = 0f) }
-        try {
-            val file = container.exporter.mixdown(
-                Stem.entries.map { container.repository.stemFile(songId, it) },
-                gains(s.tracks),
-                "${s.title} - $label",
-            ) { p -> _state.update { it.copy(exportProgress = p) } }
-            _share.emit(container.exporter.shareIntent(file))
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            _state.update { it.copy(message = "Falha ao exportar: ${e.message}") }
-        } finally {
-            _state.update { it.copy(exportProgress = null) }
+    fun exportMix() {
+        viewModelScope.launch {
+            val s = _state.value
+            _state.update { it.copy(exportProgress = 0f) }
+            try {
+                val file = container.exporter.mixdown(
+                    s.tracks.map { container.repository.stemFile(songId, it.stem) },
+                    gains(s.tracks),
+                    "${s.title} - ${describeMix(s.tracks)}",
+                ) { p -> _state.update { it.copy(exportProgress = p) } }
+                _share.emit(container.exporter.shareIntent(file))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(message = "Falha ao exportar: ${e.message}") }
+            } finally {
+                _state.update { it.copy(exportProgress = null) }
+            }
         }
-    } }
+    }
 
-    fun exportStem(stem: Stem) { viewModelScope.launch {
-        val file = container.exporter.copyForShare(container.repository.stemFile(songId, stem), "${_state.value.title} - ${stem.label}")
-        _share.emit(container.exporter.shareIntent(file))
-    } }
+    fun exportStem(stem: Stem) {
+        viewModelScope.launch {
+            val file = container.exporter.copyForShare(container.repository.stemFile(songId, stem), "${_state.value.title} - ${stem.label}")
+            _share.emit(container.exporter.shareIntent(file))
+        }
+    }
 
     fun messageShown() { _state.update { it.copy(message = null) } }
 
@@ -153,7 +176,7 @@ class MixerViewModel(application: Application, private val songId: String) : And
     }
 
     companion object {
-        private const val PEAK_BUCKETS = 240
+        private const val PEAK_BUCKETS = 180
 
         /** Effective linear gain per stem: solo overrides mute; slider uses a perceptual (squared) curve. */
         fun gains(tracks: List<TrackUi>): FloatArray {

@@ -1,6 +1,7 @@
 package com.anotir.stemlab.data
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -11,6 +12,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 enum class SongStatus { QUEUED, PROCESSING, READY, FAILED }
@@ -26,6 +29,8 @@ data class Song(
     val durationMs: Long = 0L,
     val error: String? = null,
     val processingMs: Long = 0L,
+    /** [com.anotir.stemlab.separation.EngineType] name. */
+    @ColumnInfo(defaultValue = "FAST") val engine: String = "FAST",
 )
 
 class Converters {
@@ -56,6 +61,9 @@ interface SongDao {
     @Query("UPDATE songs SET processingMs = :ms WHERE id = :id")
     suspend fun updateProcessingTime(id: String, ms: Long)
 
+    @Query("UPDATE songs SET engine = :engine WHERE id = :id")
+    suspend fun setEngine(id: String, engine: String)
+
     @Query("UPDATE songs SET title = :title WHERE id = :id")
     suspend fun rename(id: String, title: String)
 
@@ -63,13 +71,22 @@ interface SongDao {
     suspend fun delete(id: String)
 }
 
-@Database(entities = [Song::class], version = 1, exportSchema = true)
+@Database(entities = [Song::class], version = 2, exportSchema = true)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun songs(): SongDao
 
     companion object {
         fun create(context: Context) =
-            Room.databaseBuilder(context, AppDatabase::class.java, "stemlab.db").build()
+            Room.databaseBuilder(context, AppDatabase::class.java, "stemlab.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
+
+        /** v2 adds the separation engine; songs separated before it used Spleeter ("FAST"). */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE songs ADD COLUMN engine TEXT NOT NULL DEFAULT 'FAST'")
+            }
+        }
     }
 }

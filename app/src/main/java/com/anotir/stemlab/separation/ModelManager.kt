@@ -2,6 +2,7 @@ package com.anotir.stemlab.separation
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -11,40 +12,55 @@ import java.net.URL
 import kotlin.coroutines.coroutineContext
 
 /**
- * Downloads and caches the Spleeter 4-stems ONNX models (Apache-2.0 graph, MIT weights by Deezer)
- * on first use, keeping the APK small. Downloads are resumable-safe: they go to a `.part` file and
- * are renamed atomically only when complete.
+ * Downloads and caches the ONNX models on first use, keeping the APK small.
+ * Each file goes to a `.part` file and is renamed atomically only when complete.
  */
 class ModelManager(context: Context) {
 
     private val dir = File(context.filesDir, "models").apply { mkdirs() }
 
-    fun modelFile(stem: Stem, variant: ModelVariant) = File(dir, variant.fileName(stem))
+    // --- Spleeter (fast, 4 stems) ---
 
-    fun isReady(variant: ModelVariant) = Stem.entries.all { modelFile(it, variant).let { f -> f.exists() && f.length() > MIN_SIZE } }
+    fun spleeterFile(stem: Stem, variant: ModelVariant) = File(dir, variant.fileName(stem))
 
-    fun delete(variant: ModelVariant) = Stem.entries.forEach { modelFile(it, variant).delete() }
+    fun isSpleeterReady(variant: ModelVariant) =
+        ModelVariant.SPLEETER_STEMS.all { spleeterFile(it, variant).isComplete() }
 
-    /** Ensures all four models exist. [onProgress] receives 0..1 across the whole download. */
-    suspend fun ensure(variant: ModelVariant, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
-        val stems = Stem.entries
+    fun deleteSpleeter(variant: ModelVariant) = ModelVariant.SPLEETER_STEMS.forEach { spleeterFile(it, variant).delete() }
+
+    suspend fun ensureSpleeter(variant: ModelVariant, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+        val stems = ModelVariant.SPLEETER_STEMS
         val total = variant.approxBytesPerStem * stems.size
         var doneBytes = 0L
         for (stem in stems) {
-            val target = modelFile(stem, variant)
-            if (target.exists() && target.length() > MIN_SIZE) {
-                doneBytes += variant.approxBytesPerStem
-                onProgress((doneBytes.toFloat() / total).coerceAtMost(1f))
-                continue
-            }
-            val base = doneBytes
-            download(URL("$BASE_URL/${variant.fileName(stem)}"), target) { bytes ->
-                onProgress(((base + bytes).toFloat() / total).coerceAtMost(1f))
+            val target = spleeterFile(stem, variant)
+            if (!target.isComplete()) {
+                val base = doneBytes
+                download(URL("$SPLEETER_BASE_URL/${variant.fileName(stem)}"), target) { bytes ->
+                    onProgress(((base + bytes).toFloat() / total).coerceAtMost(1f))
+                }
             }
             doneBytes += variant.approxBytesPerStem
+            onProgress((doneBytes.toFloat() / total).coerceAtMost(1f))
+        }
+    }
+
+    // --- HT-Demucs (high quality, 6 stems) ---
+
+    val demucsFile: File get() = File(dir, Demucs.FILE_NAME)
+
+    fun isDemucsReady() = demucsFile.isComplete()
+
+    suspend fun ensureDemucs(onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+        if (!demucsFile.isComplete()) {
+            download(URL(Demucs.URL), demucsFile) { bytes ->
+                onProgress((bytes.toFloat() / Demucs.APPROX_BYTES).coerceAtMost(1f))
+            }
         }
         onProgress(1f)
     }
+
+    private fun File.isComplete() = exists() && length() > MIN_SIZE
 
     private suspend fun download(url: URL, target: File, onBytes: (Long) -> Unit) {
         val part = File(target.parentFile, target.name + ".part")
@@ -58,7 +74,7 @@ class ModelManager(context: Context) {
                     setRequestProperty("User-Agent", "StemLab-Android")
                 }
                 try {
-                    if (conn.responseCode !in 200..299) throw IOException("HTTP ${conn.responseCode} ao baixar ${url.path}")
+                    if (conn.responseCode !in 200..299) throw IOException("HTTP ${conn.responseCode} ao baixar ${target.name}")
                     conn.inputStream.use { input ->
                         part.outputStream().use { out ->
                             val buf = ByteArray(256 * 1024)
@@ -81,14 +97,14 @@ class ModelManager(context: Context) {
                 return
             } catch (e: IOException) {
                 part.delete()
-                if (++attempt >= 3) throw e
-                kotlinx.coroutines.delay(2_000L * attempt)
+                if (++attempt >= 3) throw IOException("Sem conexão para baixar o modelo de IA (${e.message})", e)
+                delay(2_000L * attempt)
             }
         }
     }
 
     companion object {
-        const val BASE_URL = "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main"
+        const val SPLEETER_BASE_URL = "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main"
         private const val MIN_SIZE = 1_000_000L
     }
 }
