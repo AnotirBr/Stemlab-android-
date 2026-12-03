@@ -47,9 +47,11 @@ fun main(args: Array<String>) {
     if (full) latencyBench(env, threads, vocFtFile, demucsFile)
 
     val ort = OrtConfig(threads)
-    val vocFt = OnnxSpectrogramModel(env, vocFtFile, ort, MdxConfig.VOC_FT)
-    val kara = OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2$suffix.onnx"), ort, MdxConfig.KARAOKE_2)
-    val demucs = OnnxWaveformModel(env, demucsFile, ort, 343_980, 6)
+    val karaFile = File(models, "UVR_MDXNET_KARA_2$suffix.onnx")
+    // Models are opened per stage and closed right after, like the app does, to keep memory bounded.
+    fun vocFt(block: (OnnxSpectrogramModel) -> Unit) = OnnxSpectrogramModel(env, vocFtFile, ort, MdxConfig.VOC_FT).use(block)
+    fun kara(block: (OnnxSpectrogramModel) -> Unit) = OnnxSpectrogramModel(env, karaFile, ort, MdxConfig.KARAOKE_2).use(block)
+    fun demucs(block: (OnnxWaveformModel) -> Unit) = OnnxWaveformModel(env, demucsFile, ort, 343_980, 6).use(block)
 
     val totals = LinkedHashMap<String, Long>()
     var audioMs = 0L
@@ -68,21 +70,21 @@ fun main(args: Array<String>) {
             println("BENCH   stage=$name ms=$ms rtf=${"%.3f".format(ms.toDouble() / durationMs)}")
         }
 
-        timed("vocft") { mdx(vocFt, MdxConfig.VOC_FT, mixture, File(out, "vocals.wav"), File(out, "accompaniment.wav"), denoise = false) }
-        timed("karaoke") { mdx(kara, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nonlead.wav"), File(out, "lead.wav"), denoise = false) }
+        timed("vocft") { vocFt { m -> mdx(m, MdxConfig.VOC_FT, mixture, File(out, "vocals.wav"), File(out, "accompaniment.wav"), denoise = false) } }
+        timed("karaoke") { kara { m -> mdx(m, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nonlead.wav"), File(out, "lead.wav"), denoise = false) } }
         timed("demucs_on_instrumental") {
-            demucsRun(demucs, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "$it.wav") })
+            demucs { m -> demucsRun(m, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "$it.wav") }) }
         }
         // Candidate fast pipeline: Karaoke on the full mix (lead) → Demucs on the rest (instruments + backing).
-        timed("fast_kara_on_mix") { mdx(kara, MdxConfig.KARAOKE_2, mixture, File(out, "f_rest.wav"), File(out, "f_lead.wav"), denoise = false) }
+        timed("fast_kara_on_mix") { kara { m -> mdx(m, MdxConfig.KARAOKE_2, mixture, File(out, "f_rest.wav"), File(out, "f_lead.wav"), denoise = false) } }
         timed("fast_demucs_on_rest") {
-            demucsRun(demucs, File(out, "f_rest.wav"), listOf("f_drums", "f_bass", "f_other", "f_backing", "f_guitar", "f_piano").map { File(out, "$it.wav") })
+            demucs { m -> demucsRun(m, File(out, "f_rest.wav"), listOf("f_drums", "f_bass", "f_other", "f_backing", "f_guitar", "f_piano").map { File(out, "$it.wav") }) }
         }
         // Concurrency: karaoke and Demucs on half the threads each, at the same time.
         timed("parallel_kara_and_demucs") {
             val half = OrtConfig(maxOf(1, threads / 2))
             val k = Thread {
-                OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2$suffix.onnx"), half, MdxConfig.KARAOKE_2).use {
+                OnnxSpectrogramModel(env, karaFile, half, MdxConfig.KARAOKE_2).use {
                     mdx(it, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "p_nonlead.wav"), File(out, "p_lead.wav"), denoise = false)
                 }
             }

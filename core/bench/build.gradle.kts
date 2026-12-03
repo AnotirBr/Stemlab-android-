@@ -16,7 +16,7 @@ kotlin {
 
 application {
     mainClass.set("com.anotir.stemlab.bench.BenchKt")
-    applicationDefaultJvmArgs = listOf("-Xmx6g")
+    applicationDefaultJvmArgs = listOf("-Xmx3g")
 }
 
 dependencies {
