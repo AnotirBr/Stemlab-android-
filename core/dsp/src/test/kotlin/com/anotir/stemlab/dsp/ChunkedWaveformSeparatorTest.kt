@@ -40,6 +40,24 @@ class ChunkedWaveformSeparatorTest {
     }
 
     @Test
+    fun parallelSegmentsGiveIdenticalOutput() {
+        val segment = 100
+        val coefficients = floatArrayOf(0.25f, 0.75f)
+        val len = 2345
+        val rnd = Random(3)
+        val l = FloatArray(len) { rnd.nextFloat() - 0.5f }
+        val r = FloatArray(len) { rnd.nextFloat() - 0.5f }
+        val sequential = List(2) { ArrayStereoSink() }
+        val parallel = List(2) { ArrayStereoSink() }
+        ChunkedWaveformSeparator(segment, 2).run(ArrayStereoSource(l, r), scalingModel(segment, coefficients), sequential)
+        ChunkedWaveformSeparator(segment, 2).run(ArrayStereoSource(l, r), scalingModel(segment, coefficients), parallel, parallelism = 3)
+        for (s in 0 until 2) {
+            assertEquals(len, parallel[s].size)
+            for (i in 0 until len) assertEquals(sequential[s].left[i], parallel[s].left[i], 0f)
+        }
+    }
+
+    @Test
     fun crossFadesBetweenDisagreeingSegments() {
         // A model whose output depends on the chunk (here: a constant that changes per call)
         // must produce a smooth blend, never a hard step, inside the overlap region.

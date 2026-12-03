@@ -75,25 +75,22 @@ fun main(args: Array<String>) {
         timed("demucs_on_instrumental") {
             demucs { m -> demucsRun(m, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "$it.wav") }) }
         }
-        // Candidate fast pipeline: Karaoke on the full mix (lead) → Demucs on the rest (instruments + backing).
-        timed("fast_kara_on_mix") { kara { m -> mdx(m, MdxConfig.KARAOKE_2, mixture, File(out, "f_rest.wav"), File(out, "f_lead.wav"), denoise = false) } }
-        timed("fast_demucs_on_rest") {
-            demucs { m -> demucsRun(m, File(out, "f_rest.wav"), listOf("f_drums", "f_bass", "f_other", "f_backing", "f_guitar", "f_piano").map { File(out, "$it.wav") }) }
+        // Same stages with two chunks in flight on half the threads each (same output, less wall time).
+        val half = OrtConfig(maxOf(1, threads / 2))
+        timed("vocft_parallel2") {
+            OnnxSpectrogramModel(env, vocFtFile, half, MdxConfig.VOC_FT).use { m ->
+                mdx(m, MdxConfig.VOC_FT, mixture, File(out, "p2_vocals.wav"), File(out, "p2_accompaniment.wav"), denoise = false, parallelism = 2)
+            }
         }
-        // Concurrency: karaoke and Demucs on half the threads each, at the same time.
-        timed("parallel_kara_and_demucs") {
-            val half = OrtConfig(maxOf(1, threads / 2))
-            val k = Thread {
-                OnnxSpectrogramModel(env, karaFile, half, MdxConfig.KARAOKE_2).use {
-                    mdx(it, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "p_nonlead.wav"), File(out, "p_lead.wav"), denoise = false)
-                }
+        timed("karaoke_parallel2") {
+            OnnxSpectrogramModel(env, karaFile, half, MdxConfig.KARAOKE_2).use { m ->
+                mdx(m, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "p2_nonlead.wav"), File(out, "p2_lead.wav"), denoise = false, parallelism = 2)
             }
-            val d = Thread {
-                OnnxWaveformModel(env, demucsFile, half, 343_980, 6).use {
-                    demucsRun(it, File(out, "accompaniment.wav"), listOf("p_drums", "p_bass", "p_other", "p_vocres", "p_guitar", "p_piano").map { n -> File(out, "$n.wav") })
-                }
+        }
+        timed("demucs_parallel2") {
+            OnnxWaveformModel(env, demucsFile, half, 343_980, 6).use { m ->
+                demucsRun(m, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "p2_$it.wav") }, parallelism = 2)
             }
-            k.start(); d.start(); k.join(); d.join()
         }
         if (full) timed("harmony") { harmonyMetrics(track, out) }
     }
@@ -101,22 +98,22 @@ fun main(args: Array<String>) {
     for ((k, v) in totals) println("BENCH total stage=$k ms=$v rtf=${"%.3f".format(v.toDouble() / audioMs)}")
 }
 
-private fun mdx(model: OnnxSpectrogramModel, cfg: MdxConfig, input: File, primary: File, secondary: File, denoise: Boolean) {
+private fun mdx(model: OnnxSpectrogramModel, cfg: MdxConfig, input: File, primary: File, secondary: File, denoise: Boolean, parallelism: Int = 1) {
     WavReader(input).use { reader ->
         WavWriter(primary, 44_100).use { p ->
             WavWriter(secondary, 44_100).use { s ->
-                MdxSeparator(cfg).run(WavStereoSource(reader), model, p, s, denoise = denoise)
+                MdxSeparator(cfg).run(WavStereoSource(reader), model, p, s, denoise = denoise, parallelism = parallelism)
             }
         }
     }
 }
 
-private fun demucsRun(model: OnnxWaveformModel, input: File, outputs: List<File>) {
+private fun demucsRun(model: OnnxWaveformModel, input: File, outputs: List<File>, parallelism: Int = 1) {
     WavReader(input).use { reader ->
         val writers = outputs.map { WavWriter(it, 44_100) }
         try {
             ChunkedWaveformSeparator(model.segment, outputs.size, overlap = 0.1f)
-                .run(WavStereoSource(reader), model, writers.map { it as StereoSink })
+                .run(WavStereoSource(reader), model, writers.map { it as StereoSink }, parallelism = parallelism)
         } finally {
             writers.forEach { it.close() }
         }

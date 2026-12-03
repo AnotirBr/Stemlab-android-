@@ -41,6 +41,8 @@ class ChunkedWaveformSeparator(
         sinks: List<StereoSink>,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
+        /** Segments inferred concurrently (the model must be thread-safe when > 1). */
+        parallelism: Int = 1,
     ) {
         require(sinks.size == stems) { "Expected $stems sinks, got ${sinks.size}" }
         val length = source.length
@@ -50,7 +52,7 @@ class ChunkedWaveformSeparator(
         val keep = segment - stride
         val inL = FloatArray(segment)
         val inR = FloatArray(segment)
-        val input = FloatArray(2 * segment)
+        val slots = List(parallelism.coerceIn(1, total)) { Slot() }
         val acc = Array(stems) { FloatArray(2 * segment) }
         val weightSum = FloatArray(segment)
         val outL = FloatArray(stride)
@@ -60,58 +62,82 @@ class ChunkedWaveformSeparator(
         var offset = 0L
         var chunk = 0
         var emitted = 0L
-        while (offset < length) {
-            if (isCancelled()) throw SeparationCancelledException()
+        InferencePool(slots.size).use { pool ->
+            while (offset < length) {
+                if (isCancelled()) throw SeparationCancelledException()
+                // Gather up to `parallelism` consecutive segments (each one stride further).
+                var batch = 0
+                while (batch < slots.size && offset + batch.toLong() * stride < length) {
+                    val slot = slots[batch]
+                    System.arraycopy(inL, 0, slot.input, 0, segment)
+                    System.arraycopy(inR, 0, slot.input, segment, segment)
+                    System.arraycopy(inL, stride, inL, 0, keep)
+                    System.arraycopy(inR, stride, inR, 0, keep)
+                    fill(source, inL, inR, keep, stride)
+                    batch++
+                }
 
-            System.arraycopy(inL, 0, input, 0, segment)
-            System.arraycopy(inR, 0, input, segment, segment)
-            val out = model.separate(input)
-            require(out.size >= stems * 2 * segment) { "Model returned ${out.size} values" }
+                pool.runAll(
+                    (0 until batch).map { b ->
+                        {
+                            val slot = slots[b]
+                            val out = model.separate(slot.input)
+                            require(out.size >= stems * 2 * segment) { "Model returned ${out.size} values" }
+                            System.arraycopy(out, 0, slot.output, 0, stems * 2 * segment)
+                        }
+                    },
+                )
 
-            for (s in 0 until stems) {
-                val a = acc[s]
-                val baseL = (s * 2) * segment
-                val baseR = (s * 2 + 1) * segment
-                for (i in 0 until segment) {
-                    val w = weight[i]
-                    a[i] += out[baseL + i] * w
-                    a[segment + i] += out[baseR + i] * w
+                for (b in 0 until batch) {
+                    val out = slots[b].output
+                    for (s in 0 until stems) {
+                        val a = acc[s]
+                        val baseL = (s * 2) * segment
+                        val baseR = (s * 2 + 1) * segment
+                        for (i in 0 until segment) {
+                            val w = weight[i]
+                            a[i] += out[baseL + i] * w
+                            a[segment + i] += out[baseR + i] * w
+                        }
+                    }
+                    for (i in 0 until segment) weightSum[i] += weight[i]
+
+                    // Everything before the next segment's start is final.
+                    val n = minOf(stride.toLong(), length - offset).toInt()
+                    for (s in 0 until stems) {
+                        val a = acc[s]
+                        for (i in 0 until n) {
+                            val g = 1f / weightSum[i]
+                            outL[i] = a[i] * g
+                            outR[i] = a[segment + i] * g
+                        }
+                        sinks[s].write(outL, outR, 0, n)
+                    }
+                    emitted += n
+
+                    // Slide the accumulators forward by one stride.
+                    for (s in 0 until stems) {
+                        val a = acc[s]
+                        System.arraycopy(a, stride, a, 0, keep)
+                        a.fill(0f, keep, segment)
+                        System.arraycopy(a, segment + stride, a, segment, keep)
+                        a.fill(0f, segment + keep, 2 * segment)
+                    }
+                    System.arraycopy(weightSum, stride, weightSum, 0, keep)
+                    weightSum.fill(0f, keep, segment)
+
+                    offset += stride
+                    chunk++
+                    onProgress(chunk, total)
                 }
             }
-            for (i in 0 until segment) weightSum[i] += weight[i]
-
-            // Everything before the next chunk's start is final.
-            val n = minOf(stride.toLong(), length - offset).toInt()
-            for (s in 0 until stems) {
-                val a = acc[s]
-                for (i in 0 until n) {
-                    val g = 1f / weightSum[i]
-                    outL[i] = a[i] * g
-                    outR[i] = a[segment + i] * g
-                }
-                sinks[s].write(outL, outR, 0, n)
-            }
-            emitted += n
-
-            // Slide all windows forward by one stride.
-            for (s in 0 until stems) {
-                val a = acc[s]
-                System.arraycopy(a, stride, a, 0, keep)
-                a.fill(0f, keep, segment)
-                System.arraycopy(a, segment + stride, a, segment, keep)
-                a.fill(0f, segment + keep, 2 * segment)
-            }
-            System.arraycopy(weightSum, stride, weightSum, 0, keep)
-            weightSum.fill(0f, keep, segment)
-            System.arraycopy(inL, stride, inL, 0, keep)
-            System.arraycopy(inR, stride, inR, 0, keep)
-            fill(source, inL, inR, keep, stride)
-
-            offset += stride
-            chunk++
-            onProgress(chunk, total)
         }
         check(emitted == length) { "Emitted $emitted samples, expected $length" }
+    }
+
+    private inner class Slot {
+        val input = FloatArray(2 * segment)
+        val output = FloatArray(stems * 2 * segment)
     }
 
     /** Reads [count] frames at [at], zero-filling whatever the source cannot supply. */

@@ -78,6 +78,31 @@ class MdxSeparatorTest {
     }
 
     @Test
+    fun parallelChunksGiveIdenticalOutput() {
+        val (l, r) = random(2000, 9)
+        val a = ArrayStereoSink(); val b = ArrayStereoSink()
+        val model = SpectrogramModel { x -> FloatArray(x.size) { x[it] * 0.5f } }
+        MdxSeparator(config).run(ArrayStereoSource(l, r), model, a)
+        MdxSeparator(config).run(ArrayStereoSource(l, r), model, b, parallelism = 3)
+        assertEquals(2000, b.size)
+        for (i in 0 until 2000) {
+            assertEquals(a.left[i], b.left[i], 0f)
+            assertEquals(a.right[i], b.right[i], 0f)
+        }
+    }
+
+    @Test
+    fun silentChunksSkipTheModel() {
+        val len = 1000
+        val l = FloatArray(len); val r = FloatArray(len)
+        var calls = 0
+        val out = ArrayStereoSink()
+        MdxSeparator(config).run(ArrayStereoSource(l, r), SpectrogramModel { calls++; it.copyOf() }, out)
+        assertEquals(0, calls)
+        assertEquals(len, out.size)
+    }
+
+    @Test
     fun zeroModelSendsEverythingToSecondary() {
         val (l, r) = random(777, 5)
         val primary = ArrayStereoSink()

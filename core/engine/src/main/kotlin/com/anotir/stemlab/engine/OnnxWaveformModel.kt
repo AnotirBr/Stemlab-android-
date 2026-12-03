@@ -30,10 +30,14 @@ class OnnxWaveformModel(
         .lastOrNull()?.takeIf { it > 0 }?.toInt() ?: defaultSegment
 
     private val shape = longArrayOf(1, 2, segment.toLong())
-    private val inputBuffer = ByteBuffer.allocateDirect(2 * segment * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-    private val output = FloatArray(stems * 2 * segment)
+    // Per-thread buffers: ORT sessions accept concurrent run() calls, so segments can be inferred in parallel.
+    private val inputs = ThreadLocal.withInitial { ByteBuffer.allocateDirect(2 * segment * 4).order(ByteOrder.nativeOrder()).asFloatBuffer() }
+    private val outputs = ThreadLocal.withInitial { FloatArray(stems * 2 * segment) }
 
+    /** Thread-safe; the returned array belongs to the calling thread and is reused on its next call. */
     override fun separate(input: FloatArray): FloatArray {
+        val inputBuffer = inputs.get()
+        val output = outputs.get()
         inputBuffer.clear()
         inputBuffer.put(input, 0, 2 * segment)
         inputBuffer.rewind()

@@ -23,8 +23,9 @@ class OnnxSpectrogramModel(
 
     private val inputName = session.inputNames.first()
     private val shape = longArrayOf(1, 4, config.dimF.toLong(), config.dimT.toLong())
-    private val input = ByteBuffer.allocateDirect(config.tensorSize * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-    private val output = FloatArray(config.tensorSize)
+    // Per-thread buffers: ORT sessions accept concurrent run() calls, so chunks can be inferred in parallel.
+    private val inputs = ThreadLocal.withInitial { ByteBuffer.allocateDirect(config.tensorSize * 4).order(ByteOrder.nativeOrder()).asFloatBuffer() }
+    private val outputs = ThreadLocal.withInitial { FloatArray(config.tensorSize) }
 
     init {
         // Fail early and clearly if the file doesn't match the geometry we were told.
@@ -37,11 +38,14 @@ class OnnxSpectrogramModel(
         }
     }
 
+    /** Thread-safe; the returned array belongs to the calling thread and is reused on its next call. */
     override fun predict(input: FloatArray): FloatArray {
-        this.input.clear()
-        this.input.put(input, 0, config.tensorSize)
-        this.input.rewind()
-        OnnxTensor.createTensor(env, this.input, shape).use { tensor ->
+        val buffer = inputs.get()
+        val output = outputs.get()
+        buffer.clear()
+        buffer.put(input, 0, config.tensorSize)
+        buffer.rewind()
+        OnnxTensor.createTensor(env, buffer, shape).use { tensor ->
             session.run(mapOf(inputName to tensor)).use { result ->
                 val fb = (result.get(0) as OnnxTensor).floatBuffer
                 check(fb.remaining() >= output.size) { "Saída inesperada do modelo: ${fb.remaining()}" }

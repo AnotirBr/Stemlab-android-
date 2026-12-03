@@ -68,6 +68,8 @@ class MdxSeparator(private val config: MdxConfig) {
         denoise: Boolean = false,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
+        /** Chunks inferred concurrently (the model must be thread-safe when > 1). */
+        parallelism: Int = 1,
     ) {
         val length = source.length
         val total = chunkCount(length)
@@ -76,15 +78,13 @@ class MdxSeparator(private val config: MdxConfig) {
         val trim = config.trim
         val gen = config.genSize
         val keep = chunk - gen // == 2·trim
+        val slots = List(parallelism.coerceIn(1, total)) { Slot(chunk, config.tensorSize) }
 
         val winL = FloatArray(chunk)
         val winR = FloatArray(chunk)
         val padded = n / 2
         val padL = FloatArray(chunk + 2 * padded)
         val padR = FloatArray(chunk + 2 * padded)
-        val tensor = FloatArray(config.tensorSize)
-        val negated = if (denoise) FloatArray(config.tensorSize) else null
-        val estimate = FloatArray(config.tensorSize)
         val olaL = FloatArray(chunk + n)
         val olaR = FloatArray(chunk + n)
         val envelope = FloatArray(chunk + n)
@@ -92,110 +92,169 @@ class MdxSeparator(private val config: MdxConfig) {
         val outR = FloatArray(gen)
         val secL = FloatArray(gen)
         val secR = FloatArray(gen)
+        val plane = dimF * dimT
 
         // Window 0 covers [−trim, chunk − trim) of the song.
         winL.fill(0f, 0, trim); winR.fill(0f, 0, trim)
         fill(source, winL, winR, trim, chunk - trim)
 
         var emitted = 0L
-        for (c in 0 until total) {
-            if (isCancelled()) throw SeparationCancelledException()
+        var c = 0
+        InferencePool(slots.size).use { pool ->
+            while (c < total) {
+                if (isCancelled()) throw SeparationCancelledException()
+                val batch = minOf(slots.size, total - c)
 
-            // --- STFT (torch.stft center=True, reflect padding) ---
-            System.arraycopy(winL, 0, padL, padded, chunk)
-            System.arraycopy(winR, 0, padR, padded, chunk)
-            for (j in 1..padded) {
-                padL[padded - j] = winL[j.coerceAtMost(chunk - 1)]
-                padR[padded - j] = winR[j.coerceAtMost(chunk - 1)]
-                padL[padded + chunk - 1 + j] = winL[(chunk - 1 - j).coerceAtLeast(0)]
-                padR[padded + chunk - 1 + j] = winR[(chunk - 1 - j).coerceAtLeast(0)]
-            }
-            val plane = dimF * dimT
-            for (t in 0 until dimT) {
-                val off = t * hop
-                for (i in 0 until n) {
-                    val w = window[i]
-                    re[i] = padL[off + i] * w
-                    im[i] = padR[off + i] * w
+                // 1) STFT of the next `batch` windows (sequential: shares FFT scratch), sliding as we go.
+                for (b in 0 until batch) {
+                    val slot = slots[b]
+                    System.arraycopy(winL, 0, slot.winL, 0, chunk)
+                    System.arraycopy(winR, 0, slot.winR, 0, chunk)
+                    slot.silent = skipSilence && isSilent(winL, winR)
+                    if (!slot.silent) stft(slot.winL, slot.winR, padL, padR, slot.tensor)
+                    System.arraycopy(winL, gen, winL, 0, keep)
+                    System.arraycopy(winR, gen, winR, 0, keep)
+                    fill(source, winL, winR, keep, gen)
                 }
-                fft.forward(re, im)
-                for (k in 0 until dimF) {
-                    val idx0 = k * dimT + t
-                    if (k < zeroedBins) {
-                        // UVR zeroes the lowest bins before inference (DC/sub-bass rumble confuses the nets).
-                        tensor[idx0] = 0f; tensor[plane + idx0] = 0f; tensor[2 * plane + idx0] = 0f; tensor[3 * plane + idx0] = 0f
-                        continue
+
+                // 2) Inference, concurrently across slots.
+                pool.runAll(
+                    (0 until batch).map { b ->
+                        {
+                            val slot = slots[b]
+                            if (slot.silent) {
+                                slot.estimate.fill(0f)
+                            } else {
+                                System.arraycopy(model.predict(slot.tensor), 0, slot.estimate, 0, config.tensorSize)
+                                if (denoise) {
+                                    for (i in slot.tensor.indices) slot.tensor[i] = -slot.tensor[i]
+                                    val neg = model.predict(slot.tensor)
+                                    for (i in slot.estimate.indices) slot.estimate[i] = 0.5f * (slot.estimate[i] - neg[i])
+                                }
+                            }
+                        }
+                    },
+                )
+
+                // 3) iSTFT and output, in order.
+                for (b in 0 until batch) {
+                    val slot = slots[b]
+                    val count = minOf(gen.toLong(), length - emitted).toInt()
+                    if (slot.silent) {
+                        outL.fill(0f, 0, count); outR.fill(0f, 0, count)
+                    } else {
+                        istft(slot.estimate, plane, olaL, olaR, envelope)
+                        val g = config.compensate
+                        for (i in 0 until count) {
+                            val p = padded + trim + i
+                            val e = envelope[p].let { if (it > 1e-8f) 1f / it else 0f }
+                            outL[i] = olaL[p] * e * g
+                            outR[i] = olaR[p] * e * g
+                        }
                     }
-                    val nk = if (k == 0) 0 else n - k
-                    val a = re[k]; val b = im[k]; val cc = re[nk]; val d = im[nk]
-                    val idx = k * dimT + t
-                    tensor[idx] = 0.5f * (a + cc)               // L.re
-                    tensor[plane + idx] = 0.5f * (b - d)        // L.im
-                    tensor[2 * plane + idx] = 0.5f * (b + d)    // R.re
-                    tensor[3 * plane + idx] = 0.5f * (cc - a)   // R.im
-                }
-            }
-
-            // --- Model (optionally denoised) ---
-            System.arraycopy(model.predict(tensor), 0, estimate, 0, config.tensorSize)
-            if (negated != null) {
-                for (i in tensor.indices) negated[i] = -tensor[i]
-                val neg = model.predict(negated)
-                for (i in estimate.indices) estimate[i] = 0.5f * (estimate[i] - neg[i])
-            }
-
-            // --- iSTFT (centre, window² envelope) ---
-            olaL.fill(0f); olaR.fill(0f); envelope.fill(0f)
-            for (t in 0 until dimT) {
-                for (k in 0 until n) { re[k] = 0f; im[k] = 0f }
-                for (k in 0 until dimF) {
-                    val idx = k * dimT + t
-                    val lr = estimate[idx]; val li = estimate[plane + idx]
-                    val rr = estimate[2 * plane + idx]; val ri = estimate[3 * plane + idx]
-                    // Z[k] = L + iR ; Z[N−k] = conj(L) + i·conj(R)
-                    re[k] = lr - ri
-                    im[k] = li + rr
-                    if (k != 0) {
-                        re[n - k] = lr + ri
-                        im[n - k] = rr - li
+                    for (i in 0 until count) {
+                        secL[i] = slot.winL[trim + i] - outL[i]
+                        secR[i] = slot.winR[trim + i] - outR[i]
                     }
+                    primary.write(outL, outR, 0, count)
+                    secondary?.write(secL, secR, 0, count)
+                    emitted += count
                 }
-                fft.inverse(re, im)
-                val off = t * hop
-                for (i in 0 until n) {
-                    val w = window[i]
-                    olaL[off + i] += re[i] * w
-                    olaR[off + i] += im[i] * w
-                    envelope[off + i] += w * w
-                }
+                c += batch
+                onProgress(c, total)
             }
-
-            // Centre of the chunk: samples [trim, trim + gen) of the window ↔ padded index + n/2.
-            val count = minOf(gen.toLong(), length - emitted).toInt()
-            val g = config.compensate
-            for (i in 0 until count) {
-                val p = padded + trim + i
-                val e = envelope[p].let { if (it > 1e-8f) 1f / it else 0f }
-                outL[i] = olaL[p] * e * g
-                outR[i] = olaR[p] * e * g
-                secL[i] = winL[trim + i] - outL[i]
-                secR[i] = winR[trim + i] - outR[i]
-            }
-            primary.write(outL, outR, 0, count)
-            secondary?.write(secL, secR, 0, count)
-            emitted += count
-
-            // Slide the input window by gen samples.
-            System.arraycopy(winL, gen, winL, 0, keep)
-            System.arraycopy(winR, gen, winR, 0, keep)
-            fill(source, winL, winR, keep, gen)
-            onProgress(c + 1, total)
         }
         check(emitted == length) { "Emitted $emitted samples, expected $length" }
     }
 
+    private class Slot(chunk: Int, tensorSize: Int) {
+        val winL = FloatArray(chunk)
+        val winR = FloatArray(chunk)
+        val tensor = FloatArray(tensorSize)
+        val estimate = FloatArray(tensorSize)
+        var silent = false
+    }
+
+    /** Chunks that are digital silence (e.g. instrumental passages in a vocal stem) skip inference. */
+    var skipSilence = true
+
+    private fun isSilent(l: FloatArray, r: FloatArray): Boolean {
+        for (i in l.indices) if (l[i] > SILENCE || l[i] < -SILENCE || r[i] > SILENCE || r[i] < -SILENCE) return false
+        return true
+    }
+
+    /** torch.stft(center=True, reflect padding), bins [0, dimF) packed as (L.re, L.im, R.re, R.im). */
+    private fun stft(winL: FloatArray, winR: FloatArray, padL: FloatArray, padR: FloatArray, tensor: FloatArray) {
+        val chunk = winL.size
+        val padded = n / 2
+        val plane = dimF * dimT
+        System.arraycopy(winL, 0, padL, padded, chunk)
+        System.arraycopy(winR, 0, padR, padded, chunk)
+        for (j in 1..padded) {
+            padL[padded - j] = winL[j.coerceAtMost(chunk - 1)]
+            padR[padded - j] = winR[j.coerceAtMost(chunk - 1)]
+            padL[padded + chunk - 1 + j] = winL[(chunk - 1 - j).coerceAtLeast(0)]
+            padR[padded + chunk - 1 + j] = winR[(chunk - 1 - j).coerceAtLeast(0)]
+        }
+        for (t in 0 until dimT) {
+            val off = t * hop
+            for (i in 0 until n) {
+                val w = window[i]
+                re[i] = padL[off + i] * w
+                im[i] = padR[off + i] * w
+            }
+            fft.forward(re, im)
+            for (k in 0 until dimF) {
+                val idx = k * dimT + t
+                if (k < zeroedBins) {
+                    // UVR zeroes the lowest bins before inference (DC/sub-bass rumble confuses the nets).
+                    tensor[idx] = 0f; tensor[plane + idx] = 0f; tensor[2 * plane + idx] = 0f; tensor[3 * plane + idx] = 0f
+                    continue
+                }
+                val nk = if (k == 0) 0 else n - k
+                val a = re[k]; val b = im[k]; val cc = re[nk]; val d = im[nk]
+                tensor[idx] = 0.5f * (a + cc)               // L.re
+                tensor[plane + idx] = 0.5f * (b - d)        // L.im
+                tensor[2 * plane + idx] = 0.5f * (b + d)    // R.re
+                tensor[3 * plane + idx] = 0.5f * (cc - a)   // R.im
+            }
+        }
+    }
+
+    /** Inverse of [stft] with overlap-add; fills [olaL]/[olaR] and the window² [envelope]. */
+    private fun istft(estimate: FloatArray, plane: Int, olaL: FloatArray, olaR: FloatArray, envelope: FloatArray) {
+        olaL.fill(0f); olaR.fill(0f); envelope.fill(0f)
+        for (t in 0 until dimT) {
+            for (k in 0 until n) { re[k] = 0f; im[k] = 0f }
+            for (k in 0 until dimF) {
+                val idx = k * dimT + t
+                val lr = estimate[idx]; val li = estimate[plane + idx]
+                val rr = estimate[2 * plane + idx]; val ri = estimate[3 * plane + idx]
+                // Z[k] = L + iR ; Z[N−k] = conj(L) + i·conj(R)
+                re[k] = lr - ri
+                im[k] = li + rr
+                if (k != 0) {
+                    re[n - k] = lr + ri
+                    im[n - k] = rr - li
+                }
+            }
+            fft.inverse(re, im)
+            val off = t * hop
+            for (i in 0 until n) {
+                val w = window[i]
+                olaL[off + i] += re[i] * w
+                olaR[off + i] += im[i] * w
+                envelope[off + i] += w * w
+            }
+        }
+    }
+
     var zeroLowBins = true
     private val zeroedBins get() = if (zeroLowBins) 3 else 0
+
+    private companion object {
+        const val SILENCE = 1e-4f
+    }
 
     private fun fill(source: StereoSource, l: FloatArray, r: FloatArray, at: Int, count: Int) {
         var got = 0
