@@ -98,8 +98,10 @@ class MdxSeparatorTest {
         val l = FloatArray(len) { (0.5 * sin(2 * PI * 440 * it / 44_100.0)).toFloat() }
         val out = ArrayStereoSink()
         MdxSeparator(cfg).run(ArrayStereoSource(l, l.copyOf()), SpectrogramModel { it.copyOf() }, out)
+        assertEquals(len, out.size)
+        // Skip the abrupt cut at the very end: the model only keeps bins < 17.6 kHz, so a hard edge rings.
         var maxErr = 0f
-        for (i in 0 until len) maxErr = maxOf(maxErr, kotlin.math.abs(out.left[i] - l[i]))
+        for (i in 0 until len - 8192) maxErr = maxOf(maxErr, kotlin.math.abs(out.left[i] - l[i]))
         assertTrue("max error $maxErr", maxErr < 5e-3f)
     }
 }
@@ -145,7 +147,7 @@ class KeyAndHarmonyTest {
         assertEquals(65, HarmonyPlanner.harmonyNote(62, cMajor, 2))   // D → F (minor third)
         assertEquals(57, HarmonyPlanner.harmonyNote(60, cMajor, -2))  // C → A below
         assertEquals(67, HarmonyPlanner.harmonyNote(60, cMajor, 4))   // C → G
-        assertEquals(64, HarmonyPlanner.harmonyNote(71, cMajor, -5))  // B → E below (sixth)
+        assertEquals(62, HarmonyPlanner.harmonyNote(71, cMajor, -5))  // B → D below (sixth)
         assertEquals(61, HarmonyPlanner.snapToScale(61, MusicalKey(2, false)))  // C# is in D major
         assertEquals(60, HarmonyPlanner.snapToScale(61, cMajor))                // C# snaps to C in C major
         assertEquals("Lá menor", MusicalKey(9, true).displayName)
