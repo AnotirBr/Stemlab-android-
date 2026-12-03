@@ -32,6 +32,12 @@ for track in sorted(os.listdir(out)):
         "drums   Demucs on instrumental": (ref["drums"], ["drums"]),
         "bass    Demucs on instrumental": (ref["bass"], ["bass"]),
         "other   Demucs on instrumental": (ref["other"], ["other", "guitar", "piano"]),
+        "FAST vocals = kara lead + demucs backing": (ref["vocals"], ["f_lead", "f_backing"]),
+        "FAST vocals lead only": (ref["vocals"], ["f_lead"]),
+        "FAST accomp": (ref["accompaniment"], ["f_drums", "f_bass", "f_other", "f_guitar", "f_piano"]),
+        "FAST drums": (ref["drums"], ["f_drums"]),
+        "FAST bass": (ref["bass"], ["f_bass"]),
+        "FAST other": (ref["other"], ["f_other", "f_guitar", "f_piano"]),
     }
     scores = {}
     for label, (reference, names) in candidates.items():
