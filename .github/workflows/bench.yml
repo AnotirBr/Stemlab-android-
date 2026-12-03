@@ -26,12 +26,12 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install -q musdb soundfile numpy
+          pip install -q musdb soundfile numpy onnx onnxruntime==1.20.1
       - name: Cache models
         uses: actions/cache@v4
         with:
           path: models
-          key: models-v1
+          key: models-v2
       - name: Download models
         run: |
           mkdir -p models && cd models
@@ -39,9 +39,22 @@ jobs:
           get UVR-MDX-NET-Voc_FT.onnx https://huggingface.co/masszhou/mdxnet/resolve/main/UVR-MDX-NET-Voc_FT.onnx
           get UVR_MDXNET_KARA_2.onnx https://huggingface.co/masszhou/mdxnet/resolve/main/UVR_MDXNET_KARA_2.onnx
           get htdemucs_6s_fp16weights.onnx https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx
+          get htdemucs_6s.onnx https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx
       - name: Prepare MUSDB18 excerpts
         run: python tools/bench/prepare.py data 4
-      - name: Run pipeline
-        run: ./gradlew :core:bench:run --args="$PWD/models $PWD/data $PWD/out" --stacktrace
+      - name: Quantize models (int8)
+        run: python tools/bench/quantize.py models data
+      - name: Run pipeline (fp32)
+        run: ./gradlew :core:bench:run --args="$PWD/models $PWD/data $PWD/out-fp32 fp32 full" --stacktrace
+      - name: Run pipeline (int8)
+        run: ./gradlew :core:bench:run --args="$PWD/models $PWD/data $PWD/out-int8 .int8 quick" --stacktrace
       - name: Score
-        run: python tools/bench/score.py data out
+        run: |
+          python tools/bench/score.py data out-fp32
+          python tools/bench/score.py data out-int8
+      - name: Keep int8 models for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: int8-models
+          path: models/*.int8.onnx
+          retention-days: 7

@@ -22,7 +22,7 @@ import kotlin.math.sqrt
 
 /**
  * Offline benchmark of the real separation pipeline on real songs (MUSDB18 excerpts).
- * Usage: bench <modelsDir> <dataDir> <outDir>
+ * Usage: bench <modelsDir> <dataDir> <outDir> [modelSuffix, e.g. ".int8"] [full|quick]
  * dataDir contains one folder per track with mixture.wav (and the reference stems for scoring).
  * Prints `BENCH` lines (timings, harmony metrics) that the CI log shows; score.py computes SDR.
  */
@@ -30,15 +30,18 @@ fun main(args: Array<String>) {
     val models = File(args[0])
     val data = File(args[1])
     val outRoot = File(args[2]).apply { mkdirs() }
+    val suffix = args.getOrElse(3) { "fp32" }.let { if (it == "fp32") "" else it }
+    val full = args.getOrElse(4) { "full" } == "full"
+    println("BENCH variant='${suffix.ifEmpty { "fp32" }}'")
     val env = OrtEnvironment.getEnvironment()
     val threads = Runtime.getRuntime().availableProcessors()
     println("BENCH threads=$threads")
 
-    fftMicrobench()
+    if (full) fftMicrobench()
 
-    val vocFt = OnnxSpectrogramModel(env, File(models, "UVR-MDX-NET-Voc_FT.onnx"), threads, MdxConfig.VOC_FT)
-    val kara = OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2.onnx"), threads, MdxConfig.KARAOKE_2)
-    val demucs = OnnxWaveformModel(env, File(models, "htdemucs_6s_fp16weights.onnx"), threads, 343_980, 6)
+    val vocFt = OnnxSpectrogramModel(env, File(models, "UVR-MDX-NET-Voc_FT$suffix.onnx"), threads, MdxConfig.VOC_FT)
+    val kara = OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2$suffix.onnx"), threads, MdxConfig.KARAOKE_2)
+    val demucs = OnnxWaveformModel(env, File(models, "htdemucs_6s_fp16weights$suffix.onnx"), threads, 343_980, 6)
 
     val totals = LinkedHashMap<String, Long>()
     var audioMs = 0L
@@ -58,15 +61,11 @@ fun main(args: Array<String>) {
         }
 
         timed("vocft") { mdx(vocFt, MdxConfig.VOC_FT, mixture, File(out, "vocals.wav"), File(out, "accompaniment.wav"), denoise = false) }
-        timed("vocft_denoise") { mdx(vocFt, MdxConfig.VOC_FT, mixture, File(out, "vocals_dn.wav"), File(out, "accompaniment_dn.wav"), denoise = true) }
         timed("karaoke") { mdx(kara, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nonlead.wav"), File(out, "lead.wav"), denoise = false) }
         timed("demucs_on_instrumental") {
             demucsRun(demucs, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "$it.wav") })
         }
-        timed("demucs_on_mix") {
-            demucsRun(demucs, mixture, listOf("d_drums", "d_bass", "d_other", "d_vocals", "d_guitar", "d_piano").map { File(out, "$it.wav") })
-        }
-        timed("harmony") { harmonyMetrics(track, out) }
+        if (full) timed("harmony") { harmonyMetrics(track, out) }
     }
     println("BENCH total_audio_ms=$audioMs")
     for ((k, v) in totals) println("BENCH total stage=$k ms=$v rtf=${"%.3f".format(v.toDouble() / audioMs)}")

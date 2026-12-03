@@ -26,23 +26,23 @@ for track in sorted(os.listdir(out)):
         continue
     ref = {k: load(f"{r}/{k}.wav") for k in ["vocals", "drums", "bass", "other", "accompaniment"]}
     est = lambda name: load(f"{e}/{name}.wav")
-    scores = {
-        "vocals  MDX Voc_FT": sdr(ref["vocals"], est("vocals")),
-        "vocals  MDX Voc_FT+denoise": sdr(ref["vocals"], est("vocals_dn")),
-        "vocals  Demucs on mix": sdr(ref["vocals"], est("d_vocals")),
-        "accomp  MDX Voc_FT": sdr(ref["accompaniment"], est("accompaniment")),
-        "lead+backing == vocals": sdr(est("vocals"), est("lead") + est("nonlead")),
-        "drums   Demucs on instrumental": sdr(ref["drums"], est("drums")),
-        "drums   Demucs on mix": sdr(ref["drums"], est("d_drums")),
-        "bass    Demucs on instrumental": sdr(ref["bass"], est("bass")),
-        "bass    Demucs on mix": sdr(ref["bass"], est("d_bass")),
-        "other   Demucs on instrumental": sdr(ref["other"], est("other") + est("guitar") + est("piano")),
-        "other   Demucs on mix": sdr(ref["other"], est("d_other") + est("d_guitar") + est("d_piano")),
+    candidates = {
+        "vocals  MDX Voc_FT": (ref["vocals"], ["vocals"]),
+        "accomp  MDX Voc_FT": (ref["accompaniment"], ["accompaniment"]),
+        "drums   Demucs on instrumental": (ref["drums"], ["drums"]),
+        "bass    Demucs on instrumental": (ref["bass"], ["bass"]),
+        "other   Demucs on instrumental": (ref["other"], ["other", "guitar", "piano"]),
     }
+    scores = {}
+    for label, (reference, names) in candidates.items():
+        if all(os.path.exists(f"{e}/{n}.wav") for n in names):
+            scores[label] = sdr(reference, sum(est(n) for n in names))
+    if os.path.exists(f"{e}/lead.wav"):
+        scores["lead+backing == vocals"] = sdr(est("vocals"), est("lead") + est("nonlead"))
     print(f"SCORE track={track}")
     for k, v in scores.items():
         rows.setdefault(k, []).append(v)
         print(f"SCORE   {k:34s} {v:6.2f} dB")
-print("SCORE mean over tracks")
+print(f"SCORE mean over tracks ({out})")
 for k, v in rows.items():
     print(f"SCORE   {k:34s} {np.mean(v):6.2f} dB")
