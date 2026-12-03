@@ -2,34 +2,52 @@ package com.anotir.stemlab.separation
 
 import androidx.annotation.DrawableRes
 import com.anotir.stemlab.R
+import com.anotir.stemlab.dsp.MdxConfig
 
-/** Every track the app knows how to produce. Which ones a song has depends on its [EngineType]. */
+/**
+ * Every track the app knows how to produce, in mixer display order.
+ * Which ones a song has is decided by the files on disk, so older songs keep working.
+ */
 enum class Stem(val id: String, val label: String, val colorArgb: Long, @DrawableRes val icon: Int) {
+    LEAD_VOCALS("lead", "Voz principal", 0xFFFF5C8A, R.drawable.ic_stem_vocals),
+    BACKING_VOCALS("backing", "Vozes de apoio", 0xFFE879F9, R.drawable.ic_stem_backing),
+    HARMONY("harmony", "2ª voz (gerada)", 0xFFFDE047, R.drawable.ic_stem_harmony),
     VOCALS("vocals", "Voz", 0xFFFF5C8A, R.drawable.ic_stem_vocals),
     DRUMS("drums", "Bateria", 0xFFFFB020, R.drawable.ic_stem_drums),
     BASS("bass", "Baixo", 0xFF3DDC97, R.drawable.ic_stem_bass),
-    GUITAR("guitar", "Guitarra", 0xFFFF7A45, R.drawable.ic_stem_guitar),
+    GUITAR("guitar", "Guitarra/Violão", 0xFFFF7A45, R.drawable.ic_stem_guitar),
     PIANO("piano", "Piano/Teclado", 0xFF4DD0E1, R.drawable.ic_stem_piano),
     OTHER("other", "Outros", 0xFF5B8CFF, R.drawable.ic_stem_other);
 
     val fileName: String get() = "$id.wav"
+    val isVoice: Boolean get() = this == LEAD_VOCALS || this == BACKING_VOCALS || this == HARMONY || this == VOCALS
+
+    /** Short name for "Sem …" presets. */
+    val shortLabel: String get() = when (this) {
+        LEAD_VOCALS -> "voz principal"
+        BACKING_VOCALS -> "vozes de apoio"
+        HARMONY -> "2ª voz"
+        GUITAR -> "guitarra"
+        PIANO -> "piano"
+        else -> label.lowercase()
+    }
 }
 
 /** Separation engines the user can choose from when importing a song. */
 enum class EngineType(
     val label: String,
     val description: String,
-    /** Display order. */
+    /** Stems shown in the import sheet preview. */
     val stems: List<Stem>,
 ) {
     HIGH_QUALITY(
         "Alta qualidade",
-        "6 faixas: voz, bateria, baixo, guitarra, piano e outros. Modelo HT-Demucs, o mesmo tipo usado por apps profissionais.",
-        listOf(Stem.VOCALS, Stem.DRUMS, Stem.BASS, Stem.GUITAR, Stem.PIANO, Stem.OTHER),
+        "Voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros. Usa 3 modelos de IA em sequência para vozes mais limpas.",
+        listOf(Stem.LEAD_VOCALS, Stem.BACKING_VOCALS, Stem.DRUMS, Stem.BASS, Stem.GUITAR, Stem.PIANO, Stem.OTHER),
     ),
     FAST(
         "Rápido",
-        "4 faixas: voz, bateria, baixo e outros. Modelo Spleeter, leve, para celulares mais simples.",
+        "Voz, bateria, baixo e outros. Modelo leve, para celulares mais simples.",
         listOf(Stem.VOCALS, Stem.DRUMS, Stem.BASS, Stem.OTHER),
     );
 
@@ -37,6 +55,9 @@ enum class EngineType(
         fun parse(name: String?) = entries.firstOrNull { it.name == name } ?: FAST
     }
 }
+
+/** A downloadable ONNX model. */
+data class ModelSpec(val fileName: String, val url: String, val approxBytes: Long)
 
 /** Spleeter model precision. FP16 halves the download; FP32 is the fallback if a device lacks FP16 kernels. */
 enum class ModelVariant(val suffix: String, val approxBytesPerStem: Long) {
@@ -53,9 +74,19 @@ enum class ModelVariant(val suffix: String, val approxBytesPerStem: Long) {
 
 /** HT-Demucs 6-source export: output tensor order is fixed by the model. */
 object Demucs {
-    const val FILE_NAME = "htdemucs_6s_fp16weights.onnx"
-    const val URL = "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/$FILE_NAME"
-    const val APPROX_BYTES = 136_000_000L
+    val SPEC = ModelSpec(
+        "htdemucs_6s_fp16weights.onnx",
+        "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx",
+        136_000_000L,
+    )
     const val SEGMENT = 343_980
-    val OUTPUT_ORDER = listOf(Stem.DRUMS, Stem.BASS, Stem.OTHER, Stem.VOCALS, Stem.GUITAR, Stem.PIANO)
+    /** `null` = discarded (the vocal residue left in the instrumental). */
+    val OUTPUT_ORDER = listOf(Stem.DRUMS, Stem.BASS, Stem.OTHER, null, Stem.GUITAR, Stem.PIANO)
+}
+
+/** UVR MDX-Net models (MIT), mirrored on Hugging Face. */
+object Mdx {
+    private const val BASE = "https://huggingface.co/masszhou/mdxnet/resolve/main"
+    val VOCALS = ModelSpec("UVR-MDX-NET-Voc_FT.onnx", "$BASE/UVR-MDX-NET-Voc_FT.onnx", 66_800_000L) to MdxConfig.VOC_FT
+    val KARAOKE = ModelSpec("UVR_MDXNET_KARA_2.onnx", "$BASE/UVR_MDXNET_KARA_2.onnx", 52_800_000L) to MdxConfig.KARAOKE_2
 }

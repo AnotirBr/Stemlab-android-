@@ -31,6 +31,9 @@ data class Song(
     val processingMs: Long = 0L,
     /** [com.anotir.stemlab.separation.EngineType] name. */
     @ColumnInfo(defaultValue = "FAST") val engine: String = "FAST",
+    /** Detected key: pitch class 0..11, or -1 if not analysed yet. */
+    @ColumnInfo(defaultValue = "-1") val keyRoot: Int = -1,
+    @ColumnInfo(defaultValue = "0") val keyMinor: Boolean = false,
 )
 
 class Converters {
@@ -61,6 +64,9 @@ interface SongDao {
     @Query("UPDATE songs SET processingMs = :ms WHERE id = :id")
     suspend fun updateProcessingTime(id: String, ms: Long)
 
+    @Query("UPDATE songs SET keyRoot = :root, keyMinor = :minor WHERE id = :id")
+    suspend fun setKey(id: String, root: Int, minor: Boolean)
+
     @Query("UPDATE songs SET engine = :engine WHERE id = :id")
     suspend fun setEngine(id: String, engine: String)
 
@@ -71,7 +77,7 @@ interface SongDao {
     suspend fun delete(id: String)
 }
 
-@Database(entities = [Song::class], version = 2, exportSchema = true)
+@Database(entities = [Song::class], version = 3, exportSchema = true)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun songs(): SongDao
@@ -79,13 +85,21 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context) =
             Room.databaseBuilder(context, AppDatabase::class.java, "stemlab.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
 
         /** v2 adds the separation engine; songs separated before it used Spleeter ("FAST"). */
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE songs ADD COLUMN engine TEXT NOT NULL DEFAULT 'FAST'")
+            }
+        }
+
+        /** v3 stores the detected musical key. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE songs ADD COLUMN keyRoot INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE songs ADD COLUMN keyMinor INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

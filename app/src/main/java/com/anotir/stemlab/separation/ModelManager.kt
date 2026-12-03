@@ -19,46 +19,35 @@ class ModelManager(context: Context) {
 
     private val dir = File(context.filesDir, "models").apply { mkdirs() }
 
+    fun file(spec: ModelSpec) = File(dir, spec.fileName)
+
+    fun isReady(specs: List<ModelSpec>) = specs.all { file(it).isComplete() }
+
+    /** Downloads whatever is missing from [specs]; [onProgress] covers all of them (0..1). */
+    suspend fun ensure(specs: List<ModelSpec>, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+        val total = specs.sumOf { it.approxBytes }.toFloat()
+        var done = 0L
+        for (spec in specs) {
+            val target = file(spec)
+            if (!target.isComplete()) {
+                val base = done
+                download(URL(spec.url), target) { bytes -> onProgress(((base + bytes) / total).coerceAtMost(1f)) }
+            }
+            done += spec.approxBytes
+            onProgress((done / total).coerceAtMost(1f))
+        }
+    }
+
     // --- Spleeter (fast, 4 stems) ---
 
-    fun spleeterFile(stem: Stem, variant: ModelVariant) = File(dir, variant.fileName(stem))
+    private fun spleeterSpec(stem: Stem, variant: ModelVariant) =
+        ModelSpec(variant.fileName(stem), "$SPLEETER_BASE_URL/${variant.fileName(stem)}", variant.approxBytesPerStem)
 
-    fun isSpleeterReady(variant: ModelVariant) =
-        ModelVariant.SPLEETER_STEMS.all { spleeterFile(it, variant).isComplete() }
+    fun spleeterSpecs(variant: ModelVariant) = ModelVariant.SPLEETER_STEMS.map { spleeterSpec(it, variant) }
 
-    fun deleteSpleeter(variant: ModelVariant) = ModelVariant.SPLEETER_STEMS.forEach { spleeterFile(it, variant).delete() }
+    fun spleeterFile(stem: Stem, variant: ModelVariant) = file(spleeterSpec(stem, variant))
 
-    suspend fun ensureSpleeter(variant: ModelVariant, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
-        val stems = ModelVariant.SPLEETER_STEMS
-        val total = variant.approxBytesPerStem * stems.size
-        var doneBytes = 0L
-        for (stem in stems) {
-            val target = spleeterFile(stem, variant)
-            if (!target.isComplete()) {
-                val base = doneBytes
-                download(URL("$SPLEETER_BASE_URL/${variant.fileName(stem)}"), target) { bytes ->
-                    onProgress(((base + bytes).toFloat() / total).coerceAtMost(1f))
-                }
-            }
-            doneBytes += variant.approxBytesPerStem
-            onProgress((doneBytes.toFloat() / total).coerceAtMost(1f))
-        }
-    }
-
-    // --- HT-Demucs (high quality, 6 stems) ---
-
-    val demucsFile: File get() = File(dir, Demucs.FILE_NAME)
-
-    fun isDemucsReady() = demucsFile.isComplete()
-
-    suspend fun ensureDemucs(onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
-        if (!demucsFile.isComplete()) {
-            download(URL(Demucs.URL), demucsFile) { bytes ->
-                onProgress((bytes.toFloat() / Demucs.APPROX_BYTES).coerceAtMost(1f))
-            }
-        }
-        onProgress(1f)
-    }
+    fun deleteSpleeter(variant: ModelVariant) = spleeterSpecs(variant).forEach { file(it).delete() }
 
     private fun File.isComplete() = exists() && length() > MIN_SIZE
 

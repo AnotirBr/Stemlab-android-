@@ -301,19 +301,19 @@ private fun EmptyState(modifier: Modifier = Modifier) {
             initialValue = 0.6f, targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "alpha",
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             EngineType.HIGH_QUALITY.stems.forEach { stem ->
                 Box(
-                    Modifier.size(44.dp).alpha(pulse).clip(CircleShape).background(Color(stem.colorArgb).copy(alpha = 0.18f)),
+                    Modifier.size(38.dp).alpha(pulse).clip(CircleShape).background(Color(stem.colorArgb).copy(alpha = 0.18f)),
                     contentAlignment = Alignment.Center,
-                ) { Icon(painterResource(stem.icon), null, tint = Color(stem.colorArgb), modifier = Modifier.size(24.dp)) }
+                ) { Icon(painterResource(stem.icon), null, tint = Color(stem.colorArgb), modifier = Modifier.size(20.dp)) }
             }
         }
         Spacer(Modifier.height(28.dp))
         Text("Separe qualquer música", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(10.dp))
         Text(
-            "Voz, bateria, baixo, guitarra, piano e outros instrumentos em faixas independentes. Toque em \"Nova música\" para começar.",
+            "Voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros em faixas independentes, e ainda uma 2ª voz gerada pela IA. Toque em \"Nova música\" para começar.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,

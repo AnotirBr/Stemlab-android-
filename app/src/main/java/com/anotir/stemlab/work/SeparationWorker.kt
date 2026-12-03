@@ -23,6 +23,12 @@ import com.anotir.stemlab.StemLabApp
 import com.anotir.stemlab.audio.AudioDecoder
 import com.anotir.stemlab.data.SongStatus
 import com.anotir.stemlab.dsp.ChunkedWaveformSeparator
+import com.anotir.stemlab.dsp.KeyDetector
+import com.anotir.stemlab.dsp.MdxSeparator
+import com.anotir.stemlab.dsp.StereoSink
+import com.anotir.stemlab.separation.Mdx
+import com.anotir.stemlab.separation.OnnxSpectrogramModel
+import com.anotir.stemlab.separation.Stem
 import com.anotir.stemlab.dsp.ResamplingSource
 import com.anotir.stemlab.dsp.SeparationCancelledException
 import com.anotir.stemlab.dsp.SeparationEngine
@@ -131,56 +137,94 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 delay(400)
             }
         }
+        val dir = repository.songDir(id)
+        val scratch = mutableListOf<File>()
         try {
             // 1) Models (first run only).
-            when (engine) {
-                EngineType.HIGH_QUALITY -> if (!container.models.isDemucsReady()) {
-                    container.models.ensureDemucs { progress.value = Progress("Baixando IA de alta qualidade (1ª vez)", it * 0.12f) }
-                }
-                EngineType.FAST -> if (!container.models.isSpleeterReady(spleeterVariant())) {
-                    container.models.ensureSpleeter(spleeterVariant()) { progress.value = Progress("Baixando IA (1ª vez)", it * 0.12f) }
-                }
+            val specs = when (engine) {
+                EngineType.HIGH_QUALITY -> listOf(Mdx.VOCALS.first, Demucs.SPEC, Mdx.KARAOKE.first)
+                EngineType.FAST -> container.models.spleeterSpecs(spleeterVariant())
+            }
+            if (!container.models.isReady(specs)) {
+                container.models.ensure(specs) { progress.value = Progress("Baixando IA (1ª vez, use Wi-Fi)", it * 0.10f) }
             }
 
-            // 2) Decode to PCM.
-            val dir = repository.songDir(id)
-            val decoded = File(dir, "decoded.wav")
+            // 2) Decode, then resample once to 44.1 kHz so every stage reads the same file.
+            val decoded = File(dir, "decoded.wav").also { scratch += it }
             val audio = withContext(Dispatchers.IO) {
                 AudioDecoder().decode(repository.sourceFile(id), decoded, onProgress = {
-                    progress.value = Progress("Lendo o áudio", 0.12f + it * 0.06f)
+                    progress.value = Progress("Lendo o áudio", 0.10f + it * 0.03f)
                 }, isCancelled = { isStopped })
             }
             dao.updateDuration(id, audio.durationMs)
+            val mix = if (audio.sampleRate == SAMPLE_RATE) decoded else File(dir, "mix.wav").also { out ->
+                scratch += out
+                progress.value = Progress("Preparando o áudio", 0.13f)
+                transform(listOf(decoded), listOf(out)) { (src), sinks -> copy(ResamplingSource(src, audio.sampleRate, SAMPLE_RATE), sinks[0]) }
+            }
 
-            // 3) Separate into temp files, then publish atomically.
             val env = OrtEnvironment.getEnvironment()
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-            val onSeparationProgress = { done: Int, total: Int ->
-                progress.value = Progress("Separando instrumentos", 0.18f + 0.82f * done / total)
+            val outputs = mutableMapOf<Stem, File>()
+            fun tmp(stem: Stem) = File(dir, "${stem.id}.wav.tmp").also { scratch += it; outputs[stem] = it }
+            fun stage(name: String, from: Float, to: Float) = { done: Int, total: Int ->
+                progress.value = Progress(name, from + (to - from) * done / total)
             }
-            val outputOrder = when (engine) {
-                EngineType.HIGH_QUALITY -> Demucs.OUTPUT_ORDER
-                EngineType.FAST -> ModelVariant.SPLEETER_STEMS
-            }
-            val tmpFiles = outputOrder.map { File(dir, "${it.id}.wav.tmp") }
 
             when (engine) {
                 EngineType.HIGH_QUALITY -> {
-                    progress.value = Progress("Carregando IA", 0.18f)
-                    val model = OnnxWaveformModel(env, container.models.demucsFile, threads, Demucs.SEGMENT, outputOrder.size)
-                    model.use {
-                        separateTo(decoded, tmpFiles) { source, sinks ->
-                            ChunkedWaveformSeparator(model.segment, outputOrder.size).run(
-                                source, model, sinks, onSeparationProgress, isCancelled = { isStopped },
+                    // 3a) Dedicated vocal model → clean vocals + instrumental.
+                    val vocals = File(dir, "vocals.full.tmp").also { scratch += it }
+                    val instrumental = File(dir, "instrumental.tmp").also { scratch += it }
+                    progress.value = Progress("Isolando a voz", 0.14f)
+                    OnnxSpectrogramModel(env, container.models.file(Mdx.VOCALS.first), threads, Mdx.VOCALS.second).use { model ->
+                        transform(listOf(mix), listOf(vocals, instrumental)) { (src), sinks ->
+                            MdxSeparator(Mdx.VOCALS.second).run(
+                                src, model, sinks[0], sinks[1], denoise = true,
+                                onProgress = stage("Isolando a voz", 0.14f, 0.34f), isCancelled = { isStopped },
                             )
                         }
                     }
+
+                    // 3b) HT-Demucs on the instrumental only → instruments without vocal bleed.
+                    progress.value = Progress("Separando instrumentos", 0.34f)
+                    val demucsFiles = Demucs.OUTPUT_ORDER.map { it?.let(::tmp) }
+                    OnnxWaveformModel(env, container.models.file(Demucs.SPEC), threads, Demucs.SEGMENT, Demucs.OUTPUT_ORDER.size).use { model ->
+                        transform(listOf(instrumental), demucsFiles) { (src), sinks ->
+                            ChunkedWaveformSeparator(model.segment, Demucs.OUTPUT_ORDER.size).run(
+                                src, model, sinks, stage("Separando instrumentos", 0.34f, 0.80f), isCancelled = { isStopped },
+                            )
+                        }
+                    }
+
+                    // 3c) Karaoke model on the vocals → lead vs backing.
+                    progress.value = Progress("Separando voz principal e vozes de apoio", 0.80f)
+                    val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
+                    val lead = File(dir, "lead.tmp").also { scratch += it }
+                    var energies = 0.0 to 0.0
+                    OnnxSpectrogramModel(env, container.models.file(Mdx.KARAOKE.first), threads, Mdx.KARAOKE.second).use { model ->
+                        transform(listOf(vocals), listOf(nonLead, lead)) { (src), sinks ->
+                            val meterBacking = MeteringSink(sinks[0])
+                            val meterLead = MeteringSink(sinks[1])
+                            MdxSeparator(Mdx.KARAOKE.second).run(
+                                src, model, meterBacking, meterLead, denoise = false,
+                                onProgress = stage("Separando voz principal e vozes de apoio", 0.80f, 0.98f), isCancelled = { isStopped },
+                            )
+                            energies = meterBacking.energy to meterLead.energy
+                        }
+                    }
+                    // The lead singer is almost always the louder part; if the model's output is clearly
+                    // the louder one, its semantics are the other way round for this song: swap.
+                    val swapped = energies.first > energies.second * 1.5
+                    outputs[Stem.LEAD_VOCALS] = if (swapped) nonLead else lead
+                    outputs[Stem.BACKING_VOCALS] = if (swapped) lead else nonLead
                 }
                 EngineType.FAST -> {
-                    val estimators = createSpleeterEstimators(env, threads) { progress.value = Progress("Baixando IA de alta precisão", 0.12f + it * 0.06f) }
+                    val estimators = createSpleeterEstimators(env, threads) { progress.value = Progress("Baixando IA de alta precisão", 0.10f + it * 0.04f) }
                     try {
-                        separateTo(decoded, tmpFiles) { source, sinks ->
-                            SeparationEngine().run(source, estimators, sinks, onSeparationProgress, isCancelled = { isStopped })
+                        val files = ModelVariant.SPLEETER_STEMS.map(::tmp)
+                        transform(listOf(mix), files) { (src), sinks ->
+                            SeparationEngine().run(src, estimators, sinks, stage("Separando instrumentos", 0.14f, 0.98f), isCancelled = { isStopped })
                         }
                     } finally {
                         estimators.forEach { it.close() }
@@ -188,34 +232,55 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 }
             }
 
-            outputOrder.forEachIndexed { i, stem ->
+            // 4) Key detection on what is left without the voice (falls back to the full mix).
+            progress.value = Progress("Detectando o tom", 0.99f)
+            val keySource = File(dir, "instrumental.tmp").takeIf { it.exists() } ?: mix
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    WavReader(keySource).use { KeyDetector.detect(WavStereoSource(it)).key }
+                }.onSuccess { dao.setKey(id, it.root, it.minor) }
+            }
+
+            // 5) Publish.
+            for ((stem, file) in outputs) {
                 val target = repository.stemFile(id, stem)
                 target.delete()
-                check(tmpFiles[i].renameTo(target)) { "Falha ao salvar ${stem.label}" }
+                check(file.renameTo(target)) { "Falha ao salvar ${stem.label}" }
             }
-            decoded.delete()
             repository.sourceFile(id).delete()
         } finally {
             reporter.cancel()
+            scratch.forEach { it.delete() }
             repository.songDir(id).listFiles { f -> f.name.endsWith(".tmp") }?.forEach { it.delete() }
         }
     }
 
-    /** Opens the decoded mix (resampled to 44.1 kHz when needed) and one WAV writer per output. */
-    private suspend fun separateTo(
-        decoded: File,
-        outputs: List<File>,
-        block: (StereoSource, List<WavWriter>) -> Unit,
+    /**
+     * Opens [inputs] as 44.1 kHz sources and one WAV writer per output (a `null` output is discarded),
+     * runs [block] on a background thread and always closes everything.
+     */
+    private suspend fun transform(
+        inputs: List<File>,
+        outputs: List<File?>,
+        block: (List<StereoSource>, List<StereoSink>) -> Unit,
     ) = withContext(Dispatchers.Default) {
-        WavReader(decoded).use { reader ->
-            var source: StereoSource = WavStereoSource(reader)
-            if (reader.sampleRate != SAMPLE_RATE) source = ResamplingSource(source, reader.sampleRate, SAMPLE_RATE)
-            val writers = outputs.map { WavWriter(it, SAMPLE_RATE) }
-            try {
-                block(source, writers)
-            } finally {
-                writers.forEach { it.close() }
-            }
+        val readers = inputs.map { WavReader(it) }
+        val writers = outputs.map { f -> f?.let { WavWriter(it, SAMPLE_RATE) } }
+        try {
+            block(readers.map { WavStereoSource(it) }, writers.map { it ?: NullSink })
+        } finally {
+            writers.forEach { it?.close() }
+            readers.forEach { it.close() }
+        }
+    }
+
+    private fun copy(source: StereoSource, sink: StereoSink) {
+        val l = FloatArray(8192); val r = FloatArray(8192)
+        while (true) {
+            if (isStopped) throw SeparationCancelledException()
+            val n = source.read(l, r, 0, l.size)
+            if (n <= 0) break
+            sink.write(l, r, 0, n)
         }
     }
 
@@ -233,11 +298,25 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         } catch (e: OrtException) {
             if (variant != ModelVariant.FP16) throw e
             Log.w(TAG, "FP16 models unsupported, falling back to FP32", e)
-            container.models.ensureSpleeter(ModelVariant.FP32, onFallbackDownload)
+            container.models.ensure(container.models.spleeterSpecs(ModelVariant.FP32), onFallbackDownload)
             createEstimators(env, ModelVariant.FP32, threads).also {
                 prefs.edit().putString("variant", ModelVariant.FP32.name).apply()
                 container.models.deleteSpleeter(ModelVariant.FP16)
             }
+        }
+    }
+
+    private object NullSink : StereoSink {
+        override fun write(left: FloatArray, right: FloatArray, offset: Int, count: Int) = Unit
+    }
+
+    /** Passes audio through while accumulating its energy. */
+    private class MeteringSink(private val inner: StereoSink) : StereoSink {
+        var energy = 0.0
+            private set
+        override fun write(left: FloatArray, right: FloatArray, offset: Int, count: Int) {
+            for (i in offset until offset + count) energy += left[i] * left[i] + right[i] * right[i]
+            inner.write(left, right, offset, count)
         }
     }
 

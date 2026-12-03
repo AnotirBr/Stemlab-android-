@@ -25,19 +25,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Forward10
-import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -89,6 +98,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.anotir.stemlab.dsp.HarmonyInterval
+import com.anotir.stemlab.dsp.HarmonyPlanner
+import com.anotir.stemlab.dsp.MusicalKey
+import com.anotir.stemlab.player.ExportFormat
+import com.anotir.stemlab.separation.Stem
 import com.anotir.stemlab.ui.components.SongCover
 import com.anotir.stemlab.ui.components.formatTime
 import java.util.Locale
@@ -104,11 +118,19 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(Unit) { vm.share.collect { context.startActivity(it) } }
-    LaunchedEffect(state.message) {
-        state.message?.let { snackbar.showSnackbar(it); vm.messageShown() }
+    LaunchedEffect(state.snack) {
+        val snack = state.snack ?: return@LaunchedEffect
+        vm.snackShown()
+        val result = snackbar.showSnackbar(
+            message = snack.text,
+            actionLabel = if (snack.delivery != null) "Compartilhar" else null,
+            duration = SnackbarDuration.Long,
+        )
+        if (result == SnackbarResult.ActionPerformed) snack.delivery?.let(vm::share)
     }
     var exportMenu by remember { mutableStateOf(false) }
     var tuningSheet by remember { mutableStateOf(false) }
+    var harmonySheet by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -116,20 +138,42 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
                 title = {},
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Voltar") } },
                 actions = {
+                    if (state.hasVoice) {
+                        TextButton(onClick = { harmonySheet = true }, enabled = !state.loading) {
+                            Icon(painterResource(Stem.HARMONY.icon), null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("2ª voz")
+                        }
+                    }
                     Box {
                         IconButton(onClick = { exportMenu = true }, enabled = !state.loading && state.error == null) {
-                            Icon(Icons.Filled.IosShare, "Exportar")
+                            Icon(Icons.Filled.Download, "Baixar")
                         }
                         DropdownMenu(expanded = exportMenu, onDismissRequest = { exportMenu = false }) {
                             DropdownMenuItem(
-                                text = { Text("Mix atual (${MixerViewModel.describeMix(state.tracks)})", fontWeight = FontWeight.SemiBold) },
-                                onClick = { exportMenu = false; vm.exportMix() },
+                                text = { Text("Baixar mix atual (${MixerViewModel.describeMix(state.tracks)})", fontWeight = FontWeight.SemiBold) },
+                                leadingIcon = { Icon(Icons.Filled.Download, null) },
+                                onClick = { exportMenu = false; vm.download(null) },
                             )
+                            DropdownMenuItem(
+                                text = { Text("Compartilhar mix atual") },
+                                leadingIcon = { Icon(Icons.Filled.Share, null) },
+                                onClick = { exportMenu = false; vm.download(null, shareAfter = true) },
+                            )
+                            HorizontalDivider()
                             state.tracks.forEach { track ->
                                 DropdownMenuItem(
-                                    text = { Text(track.stem.label) },
+                                    text = { Text("Baixar ${track.stem.label}") },
                                     leadingIcon = { Icon(painterResource(track.stem.icon), null, tint = Color(track.stem.colorArgb)) },
-                                    onClick = { exportMenu = false; vm.exportStem(track.stem) },
+                                    onClick = { exportMenu = false; vm.download(track.stem) },
+                                )
+                            }
+                            HorizontalDivider()
+                            ExportFormat.entries.forEach { format ->
+                                DropdownMenuItem(
+                                    text = { Text(format.label, style = MaterialTheme.typography.labelMedium) },
+                                    leadingIcon = { if (format == state.exportFormat) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) },
+                                    onClick = { vm.setExportFormat(format) },
                                 )
                             }
                         }
@@ -152,7 +196,7 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    item { Header(state) }
+                    item { Header(state, onKeyClick = { harmonySheet = true }) }
                     item { Presets(state, vm::applyPreset) }
                     items(state.tracks, key = { it.stem.id }) { track ->
                         TrackRow(
@@ -162,6 +206,7 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
                             onVolume = { vm.setVolume(track.stem, it) },
                             onMute = { vm.toggleMute(track.stem) },
                             onSolo = { vm.toggleSolo(track.stem) },
+                            onDownload = { vm.download(track.stem) },
                         )
                     }
                     item { Spacer(Modifier.height(8.dp)) }
@@ -175,10 +220,14 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
         TuningSheet(state.player.speed, state.player.semitones, vm::setSpeed, vm::setSemitones) { tuningSheet = false }
     }
 
+    if (harmonySheet) {
+        HarmonySheet(state, vm) { harmonySheet = false }
+    }
+
     state.exportProgress?.let { p ->
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("Exportando…") },
+            title = { Text("Salvando faixa…") },
             text = { LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {},
         )
@@ -186,7 +235,7 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
 }
 
 @Composable
-private fun Header(state: MixerUiState) {
+private fun Header(state: MixerUiState, onKeyClick: () -> Unit) {
     Row(Modifier.padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         SongCover(state.songId, Modifier.size(72.dp), corner = 16.dp)
         Spacer(Modifier.width(14.dp))
@@ -194,10 +243,30 @@ private fun Header(state: MixerUiState) {
             Text(state.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(4.dp))
             Text(
-                "${state.tracks.size} faixas • ${formatTime(state.durationMs)} • ${state.engine.label}",
+                "${state.tracks.size} faixas • ${formatTime(state.durationMs)}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(6.dp))
+            val sounding = state.soundingKey
+            val keyText = when {
+                state.detectingKey -> "Detectando o tom…"
+                sounding == null -> "Tom: definir"
+                state.player.semitones != 0 -> "Tom: ${sounding.displayName} (original ${state.key?.displayName})"
+                else -> "Tom: ${sounding.displayName}"
+            }
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onKeyClick),
+            ) {
+                Text(
+                    keyText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
         }
     }
 }
@@ -240,6 +309,7 @@ private fun TrackRow(
     onVolume: (Float) -> Unit,
     onMute: () -> Unit,
     onSolo: () -> Unit,
+    onDownload: () -> Unit,
 ) {
     val color = Color(track.stem.colorArgb)
     val audible = if (anySolo) track.solo else !track.muted
@@ -266,6 +336,10 @@ private fun TrackRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                IconButton(onClick = onDownload, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Download, "Baixar ${track.stem.label}", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+                Spacer(Modifier.width(4.dp))
                 ToggleButton("M", track.muted, Color(0xFFFF6B6B), onMute)
                 Spacer(Modifier.width(6.dp))
                 ToggleButton("S", track.solo, Color(0xFFFFC94D), onSolo)
@@ -514,6 +588,148 @@ private fun TuningSheet(
                 onClick = { onSpeed(1f); onSemitones(0) },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Restaurar original") }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HarmonySheet(state: MixerUiState, vm: MixerViewModel, onDismiss: () -> Unit) {
+    var pickingKey by remember { mutableStateOf(state.key == null) }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(
+            Modifier
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text("2ª voz", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "A IA acompanha a melodia da voz principal e canta junto um intervalo acima ou abaixo, sempre dentro da escala do tom.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(Modifier.height(20.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Tom da música", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        when {
+                            state.detectingKey -> "Detectando…"
+                            state.key == null -> "Não detectado; escolha abaixo"
+                            else -> "${state.key.displayName} (${state.key.symbol})"
+                        },
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                TextButton(onClick = { pickingKey = !pickingKey }) { Text(if (pickingKey) "Fechar" else "Corrigir") }
+            }
+            if (pickingKey) KeyPicker(state.key) { vm.setKey(it) }
+
+            Spacer(Modifier.height(20.dp))
+            Text("Intervalo", style = MaterialTheme.typography.titleMedium)
+            val key = state.key
+            HarmonyInterval.entries.forEach { interval ->
+                val selected = interval == state.harmony.interval
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { vm.setHarmonyInterval(interval) }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = selected, onClick = { vm.setHarmonyInterval(interval) })
+                    Column {
+                        Text(interval.label)
+                        if (key != null) {
+                            val tonic = 60 + key.root
+                            val target = HarmonyPlanner.harmonyNote(tonic, key, interval.scaleSteps)
+                            Text(
+                                "Ex.: ${MusicalKey.NOTE_NAMES_PT[key.root]} → ${MusicalKey.NOTE_NAMES_PT[Math.floorMod(target, 12)]}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            if (state.harmony.generating) {
+                Text("Analisando a melodia e gerando a 2ª voz…", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                Button(
+                    onClick = { vm.generateHarmony() },
+                    enabled = key != null,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text(if (state.harmony.description == null) "Gerar 2ª voz" else "Gerar de novo") }
+            }
+            state.harmony.description?.let { desc ->
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(painterResource(Stem.HARMONY.icon), null, tint = Color(Stem.HARMONY.colorArgb), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Atual: $desc", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.download(Stem.HARMONY) }) { Text("Baixar") }
+                    TextButton(onClick = { vm.removeHarmony() }) { Text("Remover") }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Dica: toque em \"Só vozes\" no mixer para ouvir a 2ª voz junto com a principal. Funciona melhor em trechos cantados por uma pessoa só.",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyPicker(current: MusicalKey?, onPick: (MusicalKey) -> Unit) {
+    var minor by remember(current) { mutableStateOf(current?.minor ?: false) }
+    Column(Modifier.padding(top = 8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(false to "Maior", true to "Menor").forEach { (isMinor, label) ->
+                val selected = minor == isMinor
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
+                        minor = isMinor
+                        current?.let { onPick(it.copy(minor = isMinor)) }
+                    },
+                ) {
+                    Text(label, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        (0 until 12).chunked(6).forEach { row ->
+            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { root ->
+                    val selected = current != null && current.root == root && current.minor == minor
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable { onPick(MusicalKey(root, minor)) },
+                    ) {
+                        Text(
+                            MusicalKey.NOTE_SYMBOLS[root] + if (minor) "m" else "",
+                            Modifier.padding(vertical = 10.dp),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
         }
     }
 }

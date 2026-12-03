@@ -170,7 +170,7 @@ object Psola {
                 m = best
                 marks += m
                 periods += p.roundToInt()
-                t = m + p
+                t = m + p.toDouble()
             } else {
                 t += f0Hop
             }

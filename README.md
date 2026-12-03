@@ -1,6 +1,6 @@
 # StemLab 🎚️
 
-App Android que separa qualquer música em **até 6 faixas — voz, bateria, baixo, guitarra, piano e outros** — usando IA que roda **100% no celular** (offline, sem enviar áudio para servidores). Inspirado no Moises.
+App Android que separa qualquer música em **até 7 faixas — voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros** — e gera uma **2ª voz** no tom da música — usando IA que roda **100% no celular** (offline, sem enviar áudio para servidores). Inspirado no Moises.
 
 ## Baixar o APK
 
@@ -13,13 +13,16 @@ No celular: baixe o `.apk`, abra e permita "instalar apps desconhecidos".
 
 - Importa áudio **e vídeo** (MP3, M4A/AAC, FLAC, OGG/Opus, WAV, MP4…) pelo seletor de arquivos ou pelo "Compartilhar" de outros apps
 - Dois motores, escolhidos ao importar:
-  - **Alta qualidade** — HT-Demucs 6 fontes (Meta): voz, bateria, baixo, **guitarra**, **piano** e outros
+  - **Alta qualidade** — 3 modelos em sequência: UVR-MDX-NET Voc_FT isola a voz → HT-Demucs 6 fontes separa os instrumentos do instrumental (sem vazamento de voz) → UVR Karaokê 2 divide **voz principal** e **vozes de apoio**
   - **Rápido** — Spleeter 4 fontes (Deezer), para celulares com pouca memória
 - Separação em segundo plano com notificação e tempo restante estimado — pode sair do app
 - Mixer multitrack em tempo real: volume, **mudo (M)** e **solo (S)** por faixa, waveform de cada stem
 - Presets: Original, Karaokê, Só voz e "Sem X" para cada instrumento (sem guitarra, sem bateria…)
 - **Velocidade** (0,5x–1,5x) e **tom** (±12 semitons) independentes, para estudar e transpor
 - **Loop A-B** para repetir um trecho
+- **Detecção de tom** (perfis Albrecht–Shanahan) com correção manual; mostra o tom transposto
+- **2ª voz gerada**: segue a melodia da voz principal (YIN) e canta terça/quinta/sexta diatônica no tom (PSOLA, preserva o timbre)
+- **Download** de qualquer faixa ou do mix em M4A ou WAV direto em Downloads/StemLab
 - Exporta o mix atual ou qualquer faixa isolada em WAV e compartilha
 
 ## Arquitetura
@@ -70,6 +73,7 @@ Sem configuração, o APK de release é assinado com a chave de debug (instaláv
 
 ## Créditos e licenças
 
-- Modelo HQ: [HT-Demucs](https://github.com/facebookresearch/demucs) © Meta (MIT), exportação ONNX 6 fontes de [StemSplitio/htdemucs-6s-onnx](https://huggingface.co/StemSplitio/htdemucs-6s-onnx)
+- Modelos de voz: [UVR-MDX-NET Voc_FT e Karaokê 2](https://github.com/Anjok07/ultimatevocalremovergui) (MIT), espelho [masszhou/mdxnet](https://huggingface.co/masszhou/mdxnet)
+- Modelo de instrumentos: [HT-Demucs](https://github.com/facebookresearch/demucs) © Meta (MIT), exportação ONNX 6 fontes de [StemSplitio/htdemucs-6s-onnx](https://huggingface.co/StemSplitio/htdemucs-6s-onnx)
 - Modelo rápido: [Spleeter](https://github.com/deezer/spleeter) © Deezer (MIT), exportação ONNX 4-stems de [Best-Practice/spleeter-4stems-onnx](https://huggingface.co/Best-Practice/spleeter-4stems-onnx) derivada do [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0)
 - [ONNX Runtime](https://onnxruntime.ai) (MIT)

@@ -59,6 +59,14 @@ class SongRepository(
 
     suspend fun rename(id: String, title: String) = dao.rename(id, title.trim())
 
+    suspend fun setKey(id: String, root: Int, minor: Boolean) = dao.setKey(id, root, minor)
+
+    /** Stems present on disk, in display order. A split lead/backing pair replaces the combined voice. */
+    fun availableStems(id: String): List<Stem> {
+        val present = Stem.entries.filter { stemFile(id, it).exists() }
+        return if (Stem.LEAD_VOCALS in present) present - Stem.VOCALS else present
+    }
+
     suspend fun delete(id: String) = withContext(Dispatchers.IO) {
         WorkManager.getInstance(context).cancelUniqueWork(workName(id))
         dao.delete(id)
