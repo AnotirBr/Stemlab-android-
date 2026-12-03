@@ -80,6 +80,7 @@ ksp {
 
 dependencies {
     implementation(project(":core:dsp"))
+    implementation(project(":core:engine"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

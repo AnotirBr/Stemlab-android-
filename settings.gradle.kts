@@ -24,3 +24,5 @@ rootProject.name = "StemLab"
 
 include(":app")
 include(":core:dsp")
+include(":core:engine")
+include(":core:bench")

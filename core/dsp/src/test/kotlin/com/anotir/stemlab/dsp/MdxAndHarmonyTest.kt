@@ -12,7 +12,7 @@ import kotlin.random.Random
 class BluesteinTest {
     @Test
     fun matchesNaiveDftForNonPowerOfTwo() {
-        for (n in listOf(60, 75, 120)) {
+        for (n in listOf(60, 75, 97, 120)) {
             val rnd = Random(n)
             val re = FloatArray(n) { rnd.nextFloat() - 0.5f }
             val im = FloatArray(n) { rnd.nextFloat() - 0.5f }
@@ -66,7 +66,7 @@ class MdxSeparatorTest {
             val (l, r) = random(len, len)
             val primary = ArrayStereoSink()
             val secondary = ArrayStereoSink()
-            MdxSeparator(config).run(ArrayStereoSource(l, r), SpectrogramModel { it.copyOf() }, primary, secondary, denoise = true)
+            MdxSeparator(config).apply { zeroLowBins = false }.run(ArrayStereoSource(l, r), SpectrogramModel { it.copyOf() }, primary, secondary, denoise = true)
             assertEquals(len, primary.size)
             assertEquals(len, secondary.size)
             for (i in 0 until len) {
@@ -82,7 +82,7 @@ class MdxSeparatorTest {
         val (l, r) = random(777, 5)
         val primary = ArrayStereoSink()
         val secondary = ArrayStereoSink()
-        MdxSeparator(config).run(ArrayStereoSource(l, r), SpectrogramModel { FloatArray(it.size) }, primary, secondary)
+        MdxSeparator(config).apply { zeroLowBins = false }.run(ArrayStereoSource(l, r), SpectrogramModel { FloatArray(it.size) }, primary, secondary)
         for (i in 0 until 777) {
             assertEquals(0f, primary.left[i], 1e-6f)
             assertEquals(l[i], secondary.left[i], 1e-6f)
@@ -97,7 +97,7 @@ class MdxSeparatorTest {
         val len = cfg.genSize + 5000
         val l = FloatArray(len) { (0.5 * sin(2 * PI * 440 * it / 44_100.0)).toFloat() }
         val out = ArrayStereoSink()
-        MdxSeparator(cfg).run(ArrayStereoSource(l, l.copyOf()), SpectrogramModel { it.copyOf() }, out)
+        MdxSeparator(cfg).apply { zeroLowBins = false }.run(ArrayStereoSource(l, l.copyOf()), SpectrogramModel { it.copyOf() }, out)
         assertEquals(len, out.size)
         // Skip the abrupt cut at the very end: the model only keeps bins < 17.6 kHz, so a hard edge rings.
         var maxErr = 0f

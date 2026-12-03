@@ -120,6 +120,12 @@ class MdxSeparator(private val config: MdxConfig) {
                 }
                 fft.forward(re, im)
                 for (k in 0 until dimF) {
+                    val idx0 = k * dimT + t
+                    if (k < zeroedBins) {
+                        // UVR zeroes the lowest bins before inference (DC/sub-bass rumble confuses the nets).
+                        tensor[idx0] = 0f; tensor[plane + idx0] = 0f; tensor[2 * plane + idx0] = 0f; tensor[3 * plane + idx0] = 0f
+                        continue
+                    }
                     val nk = if (k == 0) 0 else n - k
                     val a = re[k]; val b = im[k]; val cc = re[nk]; val d = im[nk]
                     val idx = k * dimT + t
@@ -187,6 +193,9 @@ class MdxSeparator(private val config: MdxConfig) {
         }
         check(emitted == length) { "Emitted $emitted samples, expected $length" }
     }
+
+    var zeroLowBins = true
+    private val zeroedBins get() = if (zeroLowBins) 3 else 0
 
     private fun fill(source: StereoSource, l: FloatArray, r: FloatArray, at: Int, count: Int) {
         var got = 0

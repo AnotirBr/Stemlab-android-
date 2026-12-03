@@ -27,7 +27,7 @@ import com.anotir.stemlab.dsp.KeyDetector
 import com.anotir.stemlab.dsp.MdxSeparator
 import com.anotir.stemlab.dsp.StereoSink
 import com.anotir.stemlab.separation.Mdx
-import com.anotir.stemlab.separation.OnnxSpectrogramModel
+import com.anotir.stemlab.engine.OnnxSpectrogramModel
 import com.anotir.stemlab.separation.Stem
 import com.anotir.stemlab.dsp.ResamplingSource
 import com.anotir.stemlab.dsp.SeparationCancelledException
@@ -41,7 +41,7 @@ import com.anotir.stemlab.separation.DeviceCores
 import com.anotir.stemlab.separation.EngineType
 import com.anotir.stemlab.separation.ModelVariant
 import com.anotir.stemlab.separation.OnnxStemEstimator
-import com.anotir.stemlab.separation.OnnxWaveformModel
+import com.anotir.stemlab.engine.OnnxWaveformModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
