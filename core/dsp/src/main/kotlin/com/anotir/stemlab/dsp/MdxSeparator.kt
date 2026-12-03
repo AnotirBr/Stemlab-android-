@@ -175,11 +175,15 @@ class MdxSeparator(private val config: MdxConfig) {
         var silent = false
     }
 
-    /** Chunks that are digital silence (e.g. instrumental passages in a vocal stem) skip inference. */
+    /** Chunks whose peak stays below [silenceThreshold] (e.g. instrumental passages in a vocal stem) skip inference. */
     var skipSilence = true
 
+    /** Peak level treated as silence; 1e-4 ≈ −80 dBFS. Raise it for inputs that are already a separated stem. */
+    var silenceThreshold = 1e-4f
+
     private fun isSilent(l: FloatArray, r: FloatArray): Boolean {
-        for (i in l.indices) if (l[i] > SILENCE || l[i] < -SILENCE || r[i] > SILENCE || r[i] < -SILENCE) return false
+        val t = silenceThreshold
+        for (i in l.indices) if (l[i] > t || l[i] < -t || r[i] > t || r[i] < -t) return false
         return true
     }
 
@@ -251,10 +255,6 @@ class MdxSeparator(private val config: MdxConfig) {
 
     var zeroLowBins = true
     private val zeroedBins get() = if (zeroLowBins) 3 else 0
-
-    private companion object {
-        const val SILENCE = 1e-4f
-    }
 
     private fun fill(source: StereoSource, l: FloatArray, r: FloatArray, at: Int, count: Int) {
         var got = 0

@@ -23,6 +23,7 @@ import com.anotir.stemlab.StemLabApp
 import com.anotir.stemlab.audio.AudioDecoder
 import com.anotir.stemlab.data.SongStatus
 import com.anotir.stemlab.dsp.ChunkedWaveformSeparator
+import com.anotir.stemlab.dsp.InferencePool
 import com.anotir.stemlab.dsp.KeyDetector
 import com.anotir.stemlab.dsp.MdxSeparator
 import com.anotir.stemlab.dsp.StereoSink
@@ -187,65 +188,103 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 dao.setPlayable(id, true)
             }
             val heavy = engine != EngineType.FAST
-            val vocalsEnd = if (engine == EngineType.HIGH_QUALITY) 0.40f else 0.75f
-            val karaokeEnd = if (engine == EngineType.HIGH_QUALITY) 0.55f else 0.98f
+            val hq = engine == EngineType.HIGH_QUALITY
+            val vocalsEnd = if (hq) 0.42f else 0.70f
+            val calibrating = "Otimizando para o seu celular (só na 1ª vez)"
 
             if (heavy) {
                 // 3a) Dedicated vocal model → clean vocals + instrumental (published right away).
                 val vocals = File(dir, "vocals.wav.tmp").also { scratch += it }
                 val instrumental = File(dir, "instrumental.wav.tmp").also { scratch += it }
                 progress.value = Progress("Isolando a voz", 0.14f)
-                fastestMdx(env, Mdx.VOCALS.first, Mdx.VOCALS.second, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", 0.14f) }.use { model ->
+                val (vocalModel, chunksInFlight) = openVocalModel(env, threads) { progress.value = Progress(calibrating, 0.14f) }
+                vocalModel.use { model ->
                     transform(listOf(mix), listOf(vocals, instrumental)) { (src), sinks ->
                         MdxSeparator(Mdx.VOCALS.second).run(
                             src, model, sinks[0], sinks[1], denoise = false,
                             onProgress = stage("Isolando a voz", 0.14f, vocalsEnd), isCancelled = { isStopped },
+                            parallelism = chunksInFlight,
                         )
                     }
                 }
                 publish(mapOf(Stem.VOCALS to vocals, Stem.INSTRUMENTAL to instrumental))
 
-                // 3b) Karaoke model on the vocals → lead vs backing.
-                progress.value = Progress("Separando voz principal e vozes de apoio", vocalsEnd)
-                val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
-                val lead = File(dir, "lead.tmp").also { scratch += it }
-                var energies = 0.0 to 0.0
-                fastestMdx(env, Mdx.KARAOKE.first, Mdx.KARAOKE.second, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", vocalsEnd) }.use { model ->
-                    transform(listOf(repository.stemFile(id, Stem.VOCALS)), listOf(nonLead, lead)) { (src), sinks ->
-                        val meterBacking = MeteringSink(sinks[0])
-                        val meterLead = MeteringSink(sinks[1])
-                        MdxSeparator(Mdx.KARAOKE.second).run(
-                            src, model, meterBacking, meterLead, denoise = false,
-                            onProgress = stage("Separando voz principal e vozes de apoio", vocalsEnd, karaokeEnd),
-                            isCancelled = { isStopped },
-                        )
-                        energies = meterBacking.energy to meterLead.energy
-                    }
+                // 3b) Karaoke (lead vs backing) and, in the full mode, HT-Demucs on the instrumental.
+                // Demucs alone can't keep every core busy, so on phones with room for both models they
+                // run at the same time on half the cores each (measured ~20% faster than one after the other).
+                val concurrent = hq && bigMemory && threads >= 4
+                val stageThreads = if (concurrent) threads / 2 else threads
+                val done = StageProgress()
+                val label = if (concurrent) "Separando vozes e instrumentos" else "Separando voz principal e vozes de apoio"
+                fun report() {
+                    val share = if (hq) done.karaoke * 0.4f + done.demucs * 0.6f else done.karaoke
+                    progress.value = Progress(
+                        if (!concurrent && hq && done.karaoke >= 1f) "Separando instrumentos" else label,
+                        vocalsEnd + (0.98f - vocalsEnd) * share,
+                    )
                 }
-                // The lead singer is almost always the louder part; if the model's output is clearly
-                // the louder one, its semantics are the other way round for this song: swap.
-                val swapped = energies.first > energies.second * 1.5
-                publish(
-                    mapOf(
-                        Stem.LEAD_VOCALS to if (swapped) nonLead else lead,
-                        Stem.BACKING_VOCALS to if (swapped) lead else nonLead,
-                    ),
-                )
-                repository.stemFile(id, Stem.VOCALS).delete()
-            }
 
-            if (engine == EngineType.HIGH_QUALITY) {
-                // 3c) HT-Demucs on the instrumental only → instruments without vocal bleed. Slowest step, so last.
-                progress.value = Progress("Separando instrumentos", karaokeEnd)
-                val outputs = Demucs.OUTPUT_ORDER.map { stem -> stem?.let { File(dir, "${it.id}.wav.tmp").also { f -> scratch += f } } }
-                fastestDemucs(env, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", karaokeEnd) }.use { model ->
-                    transform(listOf(repository.stemFile(id, Stem.INSTRUMENTAL)), outputs) { (src), sinks ->
-                        ChunkedWaveformSeparator(model.segment, Demucs.OUTPUT_ORDER.size, overlap = 0.1f).run(
-                            src, model, sinks, stage("Separando instrumentos", karaokeEnd, 0.98f), isCancelled = { isStopped },
-                        )
+                // Open (and on first use calibrate) models one at a time so measurements don't interfere.
+                progress.value = Progress(label, vocalsEnd)
+                val karaokeModel = fastestMdx(env, Mdx.KARAOKE.first, Mdx.KARAOKE.second, stageThreads) { progress.value = Progress(calibrating, vocalsEnd) }
+                val demucsModel = if (hq && concurrent) fastestDemucs(env, stageThreads) { progress.value = Progress(calibrating, vocalsEnd) } else null
+
+                suspend fun karaoke() {
+                    val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
+                    val lead = File(dir, "lead.tmp").also { scratch += it }
+                    var energies = 0.0 to 0.0
+                    karaokeModel.use { model ->
+                        transform(listOf(repository.stemFile(id, Stem.VOCALS)), listOf(nonLead, lead)) { (src), sinks ->
+                            val meterBacking = MeteringSink(sinks[0])
+                            val meterLead = MeteringSink(sinks[1])
+                            MdxSeparator(Mdx.KARAOKE.second).apply { silenceThreshold = 0.002f }.run(
+                                src, model, meterBacking, meterLead, denoise = false,
+                                onProgress = { d, t -> done.karaoke = d.toFloat() / t; report() },
+                                isCancelled = { isStopped },
+                            )
+                            energies = meterBacking.energy to meterLead.energy
+                        }
+                    }
+                    // The lead singer is almost always the louder part; if the model's output is clearly
+                    // the louder one, its semantics are the other way round for this song: swap.
+                    val swapped = energies.first > energies.second * 1.5
+                    publish(
+                        mapOf(
+                            Stem.LEAD_VOCALS to if (swapped) nonLead else lead,
+                            Stem.BACKING_VOCALS to if (swapped) lead else nonLead,
+                        ),
+                    )
+                }
+
+                suspend fun instruments(model: OnnxWaveformModel) {
+                    val outputs = Demucs.OUTPUT_ORDER.map { stem -> stem?.let { File(dir, "${it.id}.wav.tmp").also { f -> scratch += f } } }
+                    model.use { m ->
+                        transform(listOf(repository.stemFile(id, Stem.INSTRUMENTAL)), outputs) { (src), sinks ->
+                            ChunkedWaveformSeparator(m.segment, Demucs.OUTPUT_ORDER.size, overlap = 0.1f).run(
+                                src, m, sinks, { d, t -> done.demucs = d.toFloat() / t; report() }, isCancelled = { isStopped },
+                            )
+                        }
+                    }
+                    publish(Demucs.OUTPUT_ORDER.zip(outputs).mapNotNull { (stem, f) -> if (stem != null && f != null) stem to f else null }.toMap())
+                }
+
+                if (demucsModel != null) {
+                    try {
+                        coroutineScope {
+                            launch { karaoke() }
+                            launch { instruments(demucsModel) }
+                        }
+                    } finally {
+                        runCatching { karaokeModel.close() }
+                        runCatching { demucsModel.close() }
+                    }
+                } else {
+                    karaoke()
+                    if (hq) {
+                        instruments(fastestDemucs(env, threads) { progress.value = Progress(calibrating, progress.value.value) })
                     }
                 }
-                publish(Demucs.OUTPUT_ORDER.zip(outputs).mapNotNull { (stem, f) -> if (stem != null && f != null) stem to f else null }.toMap())
+                repository.stemFile(id, Stem.VOCALS).delete()
             }
 
             if (engine == EngineType.FAST) {
@@ -371,6 +410,55 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         Log.i(TAG, "Accelerator for ${spec.fileName}: $best ← $trials")
         prefs.edit().putString(key, best.name).apply()
         return open(OrtConfig(threads, best))
+    }
+
+    /** Progress of the two stages that may run concurrently (written from worker threads). */
+    private class StageProgress {
+        @Volatile var karaoke = 0f
+        @Volatile var demucs = 0f
+    }
+
+    /** Phones with ≥ 6 GB RAM can hold two models (or two chunks in flight) at once. */
+    private val bigMemory: Boolean by lazy {
+        val info = android.app.ActivityManager.MemoryInfo()
+        applicationContext.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+        info.totalMem >= 5_500_000_000L
+    }
+
+    /**
+     * The vocal model is the most expensive stage. On CPU, two chunks in flight on half the cores
+     * each can beat one chunk on all cores (one inference rarely keeps every core busy). That depends
+     * on the phone, so it is measured once and remembered.
+     */
+    private fun openVocalModel(env: OrtEnvironment, threads: Int, onCalibrating: () -> Unit): Pair<OnnxSpectrogramModel, Int> {
+        val (spec, config) = Mdx.VOCALS
+        val single = fastestMdx(env, spec, config, threads, onCalibrating)
+        if (!bigMemory || threads < 4 || prefs.getString("accel-${spec.fileName}-$threads", null) != Accelerator.CPU.name) {
+            return single to 1
+        }
+        val key = "par-${spec.fileName}-$threads"
+        val saved = prefs.getInt(key, 0)
+        val inFlight = if (saved > 0) saved else {
+            onCalibrating()
+            val input = AcceleratorPicker.probeInput(config.tensorSize)
+            fun ms(block: () -> Unit): Long { val t0 = System.nanoTime(); block(); return (System.nanoTime() - t0) / 1_000_000 }
+            single.predict(input)
+            val sequential = ms { single.predict(input); single.predict(input) }
+            val parallel = OnnxSpectrogramModel(env, container.models.file(spec), OrtConfig(threads / 2), config).use { half ->
+                InferencePool(2).use { pool ->
+                    val pair = listOf({ half.predict(input); Unit }, { half.predict(input); Unit })
+                    pool.runAll(pair)
+                    ms { pool.runAll(pair) }
+                }
+            }
+            val choice = if (parallel < sequential * 0.85) 2 else 1
+            Log.i(TAG, "Vocal model: 2 chunks sequential ${sequential}ms vs parallel ${parallel}ms → $choice in flight")
+            prefs.edit().putInt(key, choice).apply()
+            choice
+        }
+        if (inFlight == 1) return single to 1
+        single.close()
+        return OnnxSpectrogramModel(env, container.models.file(spec), OrtConfig(threads / 2), config) to 2
     }
 
     private fun fastestMdx(env: OrtEnvironment, spec: ModelSpec, config: MdxConfig, threads: Int, onCalibrating: () -> Unit) =

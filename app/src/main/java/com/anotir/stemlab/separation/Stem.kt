@@ -48,19 +48,19 @@ enum class EngineType(
         "Completo",
         "Voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros. Voz e instrumental ficam prontos primeiro; os instrumentos chegam depois.",
         listOf(Stem.LEAD_VOCALS, Stem.BACKING_VOCALS, Stem.DRUMS, Stem.BASS, Stem.GUITAR, Stem.PIANO, Stem.OTHER),
-        1.3f,
+        2.6f,
     ),
     VOICES(
         "Vozes",
         "Voz principal, vozes de apoio e instrumental, com a mesma qualidade de voz do Completo. Ideal para cantar e criar a 2ª voz.",
         listOf(Stem.LEAD_VOCALS, Stem.BACKING_VOCALS, Stem.INSTRUMENTAL),
-        0.45f,
+        1.6f,
     ),
     FAST(
         "Rápido",
         "Voz, bateria, baixo e outros. Modelo leve, para celulares mais simples.",
         listOf(Stem.VOCALS, Stem.DRUMS, Stem.BASS, Stem.OTHER),
-        0.25f,
+        0.3f,
     );
 
     companion object {
