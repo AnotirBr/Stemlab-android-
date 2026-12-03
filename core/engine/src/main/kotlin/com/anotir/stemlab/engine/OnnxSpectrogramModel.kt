@@ -15,16 +15,11 @@ import java.nio.ByteOrder
 class OnnxSpectrogramModel(
     private val env: OrtEnvironment,
     modelFile: File,
-    threads: Int,
+    ortConfig: OrtConfig,
     private val config: MdxConfig,
 ) : SpectrogramModel, Closeable {
 
-    private val session: OrtSession = OrtSession.SessionOptions().use { options ->
-        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        options.setIntraOpNumThreads(threads)
-        options.setInterOpNumThreads(1)
-        env.createSession(modelFile.absolutePath, options)
-    }
+    private val session: OrtSession = Sessions.create(env, modelFile, ortConfig)
 
     private val inputName = session.inputNames.first()
     private val shape = longArrayOf(1, 4, config.dimF.toLong(), config.dimT.toLong())

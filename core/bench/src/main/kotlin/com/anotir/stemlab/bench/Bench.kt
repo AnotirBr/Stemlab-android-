@@ -14,7 +14,10 @@ import com.anotir.stemlab.dsp.StereoSink
 import com.anotir.stemlab.dsp.WavReader
 import com.anotir.stemlab.dsp.WavStereoSource
 import com.anotir.stemlab.dsp.WavWriter
+import com.anotir.stemlab.engine.Accelerator
+import com.anotir.stemlab.engine.AcceleratorPicker
 import com.anotir.stemlab.engine.OnnxSpectrogramModel
+import com.anotir.stemlab.engine.OrtConfig
 import com.anotir.stemlab.engine.OnnxWaveformModel
 import java.io.File
 import kotlin.math.ln
@@ -39,9 +42,14 @@ fun main(args: Array<String>) {
 
     if (full) fftMicrobench()
 
-    val vocFt = OnnxSpectrogramModel(env, File(models, "UVR-MDX-NET-Voc_FT$suffix.onnx"), threads, MdxConfig.VOC_FT)
-    val kara = OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2$suffix.onnx"), threads, MdxConfig.KARAOKE_2)
-    val demucs = OnnxWaveformModel(env, File(models, "htdemucs_6s_fp16weights$suffix.onnx"), threads, 343_980, 6)
+    val vocFtFile = File(models, "UVR-MDX-NET-Voc_FT$suffix.onnx")
+    val demucsFile = File(models, "htdemucs_6s_fp16weights$suffix.onnx")
+    if (full) latencyBench(env, threads, vocFtFile, demucsFile)
+
+    val ort = OrtConfig(threads)
+    val vocFt = OnnxSpectrogramModel(env, vocFtFile, ort, MdxConfig.VOC_FT)
+    val kara = OnnxSpectrogramModel(env, File(models, "UVR_MDXNET_KARA_2$suffix.onnx"), ort, MdxConfig.KARAOKE_2)
+    val demucs = OnnxWaveformModel(env, demucsFile, ort, 343_980, 6)
 
     val totals = LinkedHashMap<String, Long>()
     var audioMs = 0L
@@ -91,6 +99,31 @@ private fun demucsRun(model: OnnxWaveformModel, input: File, outputs: List<File>
             writers.forEach { it.close() }
         }
     }
+}
+
+/** Same-process A/B of execution settings (machine-to-machine variance is large on CI). */
+private fun latencyBench(env: OrtEnvironment, threads: Int, vocFt: File, demucs: File) {
+    val variants = listOf(
+        "cpu threads=$threads ftz=off" to OrtConfig(threads, Accelerator.CPU, flushDenormals = false),
+        "cpu threads=$threads ftz=on" to OrtConfig(threads, Accelerator.CPU, flushDenormals = true),
+        "cpu threads=${threads / 2} ftz=on" to OrtConfig(maxOf(1, threads / 2), Accelerator.CPU, flushDenormals = true),
+        "xnnpack threads=$threads" to OrtConfig(threads, Accelerator.XNNPACK),
+    )
+    val mdxInput = AcceleratorPicker.probeInput(MdxConfig.VOC_FT.tensorSize)
+    val demucsInput = AcceleratorPicker.probeInput(2 * 343_980)
+    for ((label, cfg) in variants) {
+        val mdx = runCatching {
+            AcceleratorPicker.timeOnce({ OnnxSpectrogramModel(env, vocFt, cfg, MdxConfig.VOC_FT) }) { it.predict(mdxInput) }.first
+        }.fold({ "${it}ms" }, { "falhou: ${it.message?.take(80)}" })
+        val dem = runCatching {
+            AcceleratorPicker.timeOnce({ OnnxWaveformModel(env, demucs, cfg, 343_980, 6) }) { it.separate(demucsInput) }.first
+        }.fold({ "${it}ms" }, { "falhou: ${it.message?.take(80)}" })
+        println("BENCH latency [$label] vocft_chunk=$mdx demucs_segment=$dem")
+    }
+    val (best, trials) = AcceleratorPicker.pick(listOf(Accelerator.XNNPACK, Accelerator.NNAPI)) { acc ->
+        AcceleratorPicker.timeOnce({ OnnxSpectrogramModel(env, vocFt, OrtConfig(threads, acc), MdxConfig.VOC_FT) }) { it.predict(mdxInput) }
+    }
+    println("BENCH picker best=$best trials=$trials")
 }
 
 private fun fftMicrobench() {

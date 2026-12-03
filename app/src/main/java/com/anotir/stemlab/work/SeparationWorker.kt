@@ -27,7 +27,12 @@ import com.anotir.stemlab.dsp.KeyDetector
 import com.anotir.stemlab.dsp.MdxSeparator
 import com.anotir.stemlab.dsp.StereoSink
 import com.anotir.stemlab.separation.Mdx
+import com.anotir.stemlab.engine.Accelerator
+import com.anotir.stemlab.engine.AcceleratorPicker
 import com.anotir.stemlab.engine.OnnxSpectrogramModel
+import com.anotir.stemlab.engine.OrtConfig
+import com.anotir.stemlab.dsp.MdxConfig
+import com.anotir.stemlab.separation.ModelSpec
 import com.anotir.stemlab.separation.Stem
 import com.anotir.stemlab.dsp.ResamplingSource
 import com.anotir.stemlab.dsp.SeparationCancelledException
@@ -190,7 +195,7 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 val vocals = File(dir, "vocals.wav.tmp").also { scratch += it }
                 val instrumental = File(dir, "instrumental.wav.tmp").also { scratch += it }
                 progress.value = Progress("Isolando a voz", 0.14f)
-                OnnxSpectrogramModel(env, container.models.file(Mdx.VOCALS.first), threads, Mdx.VOCALS.second).use { model ->
+                fastestMdx(env, Mdx.VOCALS.first, Mdx.VOCALS.second, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", 0.14f) }.use { model ->
                     transform(listOf(mix), listOf(vocals, instrumental)) { (src), sinks ->
                         MdxSeparator(Mdx.VOCALS.second).run(
                             src, model, sinks[0], sinks[1], denoise = false,
@@ -205,7 +210,7 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
                 val lead = File(dir, "lead.tmp").also { scratch += it }
                 var energies = 0.0 to 0.0
-                OnnxSpectrogramModel(env, container.models.file(Mdx.KARAOKE.first), threads, Mdx.KARAOKE.second).use { model ->
+                fastestMdx(env, Mdx.KARAOKE.first, Mdx.KARAOKE.second, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", vocalsEnd) }.use { model ->
                     transform(listOf(repository.stemFile(id, Stem.VOCALS)), listOf(nonLead, lead)) { (src), sinks ->
                         val meterBacking = MeteringSink(sinks[0])
                         val meterLead = MeteringSink(sinks[1])
@@ -233,7 +238,7 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 // 3c) HT-Demucs on the instrumental only → instruments without vocal bleed. Slowest step, so last.
                 progress.value = Progress("Separando instrumentos", karaokeEnd)
                 val outputs = Demucs.OUTPUT_ORDER.map { stem -> stem?.let { File(dir, "${it.id}.wav.tmp").also { f -> scratch += f } } }
-                OnnxWaveformModel(env, container.models.file(Demucs.SPEC), threads, Demucs.SEGMENT, Demucs.OUTPUT_ORDER.size).use { model ->
+                fastestDemucs(env, threads) { progress.value = Progress("Otimizando para o seu celular (só na 1ª vez)", karaokeEnd) }.use { model ->
                     transform(listOf(repository.stemFile(id, Stem.INSTRUMENTAL)), outputs) { (src), sinks ->
                         ChunkedWaveformSeparator(model.segment, Demucs.OUTPUT_ORDER.size, overlap = 0.1f).run(
                             src, model, sinks, stage("Separando instrumentos", karaokeEnd, 0.98f), isCancelled = { isStopped },
@@ -338,6 +343,51 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val old = prefs.getFloat(key, -1f)
         prefs.edit().putFloat(key, if (old < 0f) factor else old * 0.6f + factor * 0.4f).apply()
     }
+
+    /**
+     * Opens [spec] on the fastest backend for this phone. The first time, CPU, XNNPACK and NNAPI are
+     * timed on the same input and the winner (whose output must match the CPU) is remembered.
+     */
+    private fun <M : AutoCloseable> openFastest(
+        spec: ModelSpec,
+        threads: Int,
+        open: (OrtConfig) -> M,
+        probe: (M) -> FloatArray,
+        onCalibrating: () -> Unit,
+    ): M {
+        val key = "accel-${spec.fileName}-$threads"
+        prefs.getString(key, null)?.let { saved ->
+            val acc = runCatching { Accelerator.valueOf(saved) }.getOrNull()
+            if (acc != null) {
+                runCatching { return open(OrtConfig(threads, acc)) }
+                    .onFailure { Log.w(TAG, "Saved accelerator $acc failed, recalibrating", it) }
+            }
+        }
+        onCalibrating()
+        val (best, trials) = AcceleratorPicker.pick(listOf(Accelerator.XNNPACK, Accelerator.NNAPI)) { acc ->
+            if (isStopped) throw SeparationCancelledException()
+            AcceleratorPicker.timeOnce({ open(OrtConfig(threads, acc)) }, probe)
+        }
+        Log.i(TAG, "Accelerator for ${spec.fileName}: $best ← $trials")
+        prefs.edit().putString(key, best.name).apply()
+        return open(OrtConfig(threads, best))
+    }
+
+    private fun fastestMdx(env: OrtEnvironment, spec: ModelSpec, config: MdxConfig, threads: Int, onCalibrating: () -> Unit) =
+        openFastest(
+            spec, threads,
+            open = { OnnxSpectrogramModel(env, container.models.file(spec), it, config) },
+            probe = { it.predict(AcceleratorPicker.probeInput(config.tensorSize)) },
+            onCalibrating = onCalibrating,
+        )
+
+    private fun fastestDemucs(env: OrtEnvironment, threads: Int, onCalibrating: () -> Unit) =
+        openFastest(
+            Demucs.SPEC, threads,
+            open = { OnnxWaveformModel(env, container.models.file(Demucs.SPEC), it, Demucs.SEGMENT, Demucs.OUTPUT_ORDER.size) },
+            probe = { it.separate(AcceleratorPicker.probeInput(2 * Demucs.SEGMENT)) },
+            onCalibrating = onCalibrating,
+        )
 
     private object NullSink : StereoSink {
         override fun write(left: FloatArray, right: FloatArray, offset: Int, count: Int) = Unit

@@ -17,17 +17,12 @@ import java.nio.ByteOrder
 class OnnxWaveformModel(
     private val env: OrtEnvironment,
     modelFile: File,
-    threads: Int,
+    ortConfig: OrtConfig,
     defaultSegment: Int,
     private val stems: Int,
 ) : WaveformModel, Closeable {
 
-    private val session: OrtSession = OrtSession.SessionOptions().use { options ->
-        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        options.setIntraOpNumThreads(threads)
-        options.setInterOpNumThreads(1)
-        env.createSession(modelFile.absolutePath, options)
-    }
+    private val session: OrtSession = Sessions.create(env, modelFile, ortConfig)
 
     private val inputName = session.inputNames.first()
 
