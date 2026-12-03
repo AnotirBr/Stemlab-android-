@@ -17,7 +17,9 @@ enum class Stem(val id: String, val label: String, val colorArgb: Long, @Drawabl
     BASS("bass", "Baixo", 0xFF3DDC97, R.drawable.ic_stem_bass),
     GUITAR("guitar", "Guitarra/Violão", 0xFFFF7A45, R.drawable.ic_stem_guitar),
     PIANO("piano", "Piano/Teclado", 0xFF4DD0E1, R.drawable.ic_stem_piano),
-    OTHER("other", "Outros", 0xFF5B8CFF, R.drawable.ic_stem_other);
+    OTHER("other", "Outros", 0xFF5B8CFF, R.drawable.ic_stem_other),
+    /** Everything except the voice; hidden once the individual instruments exist. */
+    INSTRUMENTAL("instrumental", "Instrumental", 0xFF94A3B8, R.drawable.ic_stem_other);
 
     val fileName: String get() = "$id.wav"
     val isVoice: Boolean get() = this == LEAD_VOCALS || this == BACKING_VOCALS || this == HARMONY || this == VOCALS
@@ -39,16 +41,26 @@ enum class EngineType(
     val description: String,
     /** Stems shown in the import sheet preview. */
     val stems: List<Stem>,
+    /** Initial guess of processing time ÷ song duration; replaced by what this phone actually measures. */
+    val defaultSpeedFactor: Float,
 ) {
     HIGH_QUALITY(
-        "Alta qualidade",
-        "Voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros. Usa 3 modelos de IA em sequência para vozes mais limpas.",
+        "Completo",
+        "Voz principal, vozes de apoio, bateria, baixo, guitarra, piano e outros. Voz e instrumental ficam prontos primeiro; os instrumentos chegam depois.",
         listOf(Stem.LEAD_VOCALS, Stem.BACKING_VOCALS, Stem.DRUMS, Stem.BASS, Stem.GUITAR, Stem.PIANO, Stem.OTHER),
+        1.3f,
+    ),
+    VOICES(
+        "Vozes",
+        "Voz principal, vozes de apoio e instrumental, com a mesma qualidade de voz do Completo. Ideal para cantar e criar a 2ª voz.",
+        listOf(Stem.LEAD_VOCALS, Stem.BACKING_VOCALS, Stem.INSTRUMENTAL),
+        0.45f,
     ),
     FAST(
         "Rápido",
         "Voz, bateria, baixo e outros. Modelo leve, para celulares mais simples.",
         listOf(Stem.VOCALS, Stem.DRUMS, Stem.BASS, Stem.OTHER),
+        0.25f,
     );
 
     companion object {

@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.anotir.stemlab.appContainer
+import com.anotir.stemlab.data.SongStatus
 import com.anotir.stemlab.dsp.HarmonyGenerator
 import com.anotir.stemlab.dsp.HarmonyInterval
 import com.anotir.stemlab.dsp.KeyDetector
@@ -29,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -97,6 +100,8 @@ data class MixerUiState(
     /** Non-null while a download/export is running. */
     val exportProgress: Float? = null,
     val snack: Snack? = null,
+    /** Set while the rest of the song is still being separated, e.g. "Separando instrumentos • 63%". */
+    val processing: String? = null,
 ) {
     val presets: List<MixPreset> get() = MixPreset.forStems(tracks.map { it.stem })
 
@@ -118,6 +123,7 @@ class MixerViewModel(application: Application, private val songId: String) : And
     private val prefs = application.getSharedPreferences("mixer", Context.MODE_PRIVATE)
     private var player: MultitrackPlayer? = null
     private var playerJob: Job? = null
+    private val playerLock = Mutex()
 
     private val _state = MutableStateFlow(
         MixerUiState(
@@ -144,6 +150,7 @@ class MixerViewModel(application: Application, private val songId: String) : And
                 }
                 loadPlayer()
                 if (song.keyRoot < 0) detectKey()
+                watchSeparation()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -153,7 +160,9 @@ class MixerViewModel(application: Application, private val songId: String) : And
     }
 
     /** (Re)creates the player from the stems on disk, keeping position, tempo, pitch and track settings. */
-    private suspend fun loadPlayer() {
+    private suspend fun loadPlayer() = playerLock.withLock { loadPlayerLocked() }
+
+    private suspend fun loadPlayerLocked() {
         val previous = player
         val wasPlaying = previous?.state?.value?.isPlaying == true
         val position = previous?.positionMs ?: 0L
@@ -194,6 +203,27 @@ class MixerViewModel(application: Application, private val songId: String) : And
             while (true) {
                 _state.update { it.copy(positionMs = p.positionMs) }
                 delay(if (p.state.value.isPlaying) 33 else 200)
+            }
+        }
+    }
+
+    /** While separation continues in the background, pick up each newly finished track. */
+    private fun watchSeparation() {
+        viewModelScope.launch {
+            repository.observe(songId).collect { song ->
+                song ?: return@collect
+                val busy = song.status == SongStatus.PROCESSING || song.status == SongStatus.QUEUED
+                _state.update {
+                    it.copy(processing = if (busy) "${song.stage ?: "Processando"} • ${(song.progress * 100).toInt()}%" else null)
+                }
+                if (song.keyRoot >= 0 && _state.value.key == null) {
+                    _state.update { it.copy(key = MusicalKey(song.keyRoot, song.keyMinor)) }
+                }
+                val onDisk = withContext(Dispatchers.IO) { repository.availableStems(songId) }
+                if (onDisk.isNotEmpty() && onDisk != _state.value.tracks.map { it.stem }) {
+                    loadPlayer()
+                    if (!busy) _state.update { it.copy(snack = Snack("Separação concluída: todas as faixas prontas")) }
+                }
             }
         }
     }

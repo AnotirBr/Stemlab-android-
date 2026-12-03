@@ -97,6 +97,7 @@ fun LibraryScreen(
     val songs by vm.songs.collectAsStateWithLifecycle()
     val pending by vm.pendingImport.collectAsStateWithLifecycle()
     val preferred by vm.preferredEngine.collectAsStateWithLifecycle()
+    val pendingDuration by vm.pendingDurationMs.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
@@ -154,7 +155,7 @@ fun LibraryScreen(
                     SongCard(
                         song = song,
                         modifier = Modifier.animateItem(),
-                        onClick = { if (song.status == SongStatus.READY) onOpenSong(song.id) },
+                        onClick = { if (song.status == SongStatus.READY || song.playable) onOpenSong(song.id) },
                         onRetry = { engine -> vm.retry(song.id, engine) },
                         onRename = { renaming = song },
                         onDelete = { deleting = song },
@@ -168,6 +169,14 @@ fun LibraryScreen(
         EngineSheet(
             initial = preferred,
             lowMemory = vm.lowMemoryDevice,
+            estimate = { engine ->
+                pendingDuration?.let { d ->
+                    val (factor, learned) = vm.speedFactor(engine)
+                    val minutes = (d * factor / 60_000f)
+                    val text = if (minutes < 1f) "menos de 1 min" else "≈ ${Math.round(minutes)} min"
+                    if (learned) "$text neste celular" else "$text (estimativa)"
+                }
+            },
             onDismiss = vm::cancelImport,
             onConfirm = { engine ->
                 vm.confirmImport(engine)
@@ -204,6 +213,7 @@ fun LibraryScreen(
 private fun EngineSheet(
     initial: EngineType,
     lowMemory: Boolean,
+    estimate: (EngineType) -> String?,
     onDismiss: () -> Unit,
     onConfirm: (EngineType) -> Unit,
 ) {
@@ -235,10 +245,10 @@ private fun EngineSheet(
                         Column(Modifier.weight(1f).padding(top = 10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(engine.label, style = MaterialTheme.typography.titleMedium)
-                                if (engine == EngineType.HIGH_QUALITY) {
+                                estimate(engine)?.let { eta ->
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        "RECOMENDADO",
+                                        eta,
                                         style = MaterialTheme.typography.labelMedium,
                                         color = Color.White,
                                         modifier = Modifier.clip(RoundedCornerShape(6.dp))
@@ -380,6 +390,14 @@ private fun SongCard(
                         DropdownMenuItem(text = { Text("Excluir") }, onClick = { menu = false; onDelete() })
                     }
                 }
+            }
+            if (song.status == SongStatus.PROCESSING && song.playable) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "▶ Toque para já ouvir voz e instrumental",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
             }
             if (song.status == SongStatus.PROCESSING || song.status == SongStatus.QUEUED) {
                 Spacer(Modifier.height(10.dp))

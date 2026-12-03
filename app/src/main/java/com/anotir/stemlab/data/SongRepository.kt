@@ -63,8 +63,10 @@ class SongRepository(
 
     /** Stems present on disk, in display order. A split lead/backing pair replaces the combined voice. */
     fun availableStems(id: String): List<Stem> {
-        val present = Stem.entries.filter { stemFile(id, it).exists() }
-        return if (Stem.LEAD_VOCALS in present) present - Stem.VOCALS else present
+        var present = Stem.entries.filter { stemFile(id, it).exists() }
+        if (Stem.LEAD_VOCALS in present) present = present - Stem.VOCALS
+        if (present.any { !it.isVoice && it != Stem.INSTRUMENTAL }) present = present - Stem.INSTRUMENTAL
+        return present
     }
 
     suspend fun delete(id: String) = withContext(Dispatchers.IO) {

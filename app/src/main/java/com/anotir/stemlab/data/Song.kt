@@ -34,6 +34,8 @@ data class Song(
     /** Detected key: pitch class 0..11, or -1 if not analysed yet. */
     @ColumnInfo(defaultValue = "-1") val keyRoot: Int = -1,
     @ColumnInfo(defaultValue = "0") val keyMinor: Boolean = false,
+    /** True as soon as some stems can be played, even while the rest is still being separated. */
+    @ColumnInfo(defaultValue = "0") val playable: Boolean = false,
 )
 
 class Converters {
@@ -64,6 +66,9 @@ interface SongDao {
     @Query("UPDATE songs SET processingMs = :ms WHERE id = :id")
     suspend fun updateProcessingTime(id: String, ms: Long)
 
+    @Query("UPDATE songs SET playable = :playable WHERE id = :id")
+    suspend fun setPlayable(id: String, playable: Boolean)
+
     @Query("UPDATE songs SET keyRoot = :root, keyMinor = :minor WHERE id = :id")
     suspend fun setKey(id: String, root: Int, minor: Boolean)
 
@@ -77,7 +82,7 @@ interface SongDao {
     suspend fun delete(id: String)
 }
 
-@Database(entities = [Song::class], version = 3, exportSchema = true)
+@Database(entities = [Song::class], version = 4, exportSchema = true)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun songs(): SongDao
@@ -85,7 +90,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context) =
             Room.databaseBuilder(context, AppDatabase::class.java, "stemlab.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
 
         /** v2 adds the separation engine; songs separated before it used Spleeter ("FAST"). */
@@ -100,6 +105,14 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE songs ADD COLUMN keyRoot INTEGER NOT NULL DEFAULT -1")
                 db.execSQL("ALTER TABLE songs ADD COLUMN keyMinor INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v4 lets partially separated songs be opened; finished songs are playable. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE songs ADD COLUMN playable INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE songs SET playable = 1 WHERE status = 'READY'")
             }
         }
     }

@@ -197,6 +197,22 @@ fun MixerScreen(songId: String, onBack: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     item { Header(state, onKeyClick = { harmonySheet = true }) }
+                    state.processing?.let { text ->
+                        item {
+                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                    Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Text(
+                                        "Você já pode ouvir as faixas prontas; as outras aparecem aqui sozinhas.",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
                     item { Presets(state, vm::applyPreset) }
                     items(state.tracks, key = { it.stem.id }) { track ->
                         TrackRow(

@@ -37,6 +37,7 @@ import com.anotir.stemlab.dsp.WavReader
 import com.anotir.stemlab.dsp.WavStereoSource
 import com.anotir.stemlab.dsp.WavWriter
 import com.anotir.stemlab.separation.Demucs
+import com.anotir.stemlab.separation.DeviceCores
 import com.anotir.stemlab.separation.EngineType
 import com.anotir.stemlab.separation.ModelVariant
 import com.anotir.stemlab.separation.OnnxStemEstimator
@@ -62,7 +63,7 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
     private val container = (context.applicationContext as StemLabApp).container
     private val repository = container.repository
     private val dao = container.database.songs()
-    private val prefs = context.getSharedPreferences("engine", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val notificationId = (params.id.hashCode() and 0x7FFFFFFF) or 1
 
     private data class Progress(val stage: String, val value: Float)
@@ -96,6 +97,7 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
             try {
                 process(id, song.title, engine)
                 dao.updateProcessingTime(id, System.currentTimeMillis() - started)
+                recordSpeed(id, engine)
                 dao.updateState(id, SongStatus.READY, null, 1f, null)
                 notifyFinished(id, song.title, success = true)
                 Result.success()
@@ -142,7 +144,8 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         try {
             // 1) Models (first run only).
             val specs = when (engine) {
-                EngineType.HIGH_QUALITY -> listOf(Mdx.VOCALS.first, Demucs.SPEC, Mdx.KARAOKE.first)
+                EngineType.HIGH_QUALITY -> listOf(Mdx.VOCALS.first, Mdx.KARAOKE.first, Demucs.SPEC)
+                EngineType.VOICES -> listOf(Mdx.VOCALS.first, Mdx.KARAOKE.first)
                 EngineType.FAST -> container.models.spleeterSpecs(spleeterVariant())
             }
             if (!container.models.isReady(specs)) {
@@ -164,89 +167,106 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
             }
 
             val env = OrtEnvironment.getEnvironment()
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-            val outputs = mutableMapOf<Stem, File>()
-            fun tmp(stem: Stem) = File(dir, "${stem.id}.wav.tmp").also { scratch += it; outputs[stem] = it }
+            val threads = DeviceCores.performanceCores
+            processingStarted = System.currentTimeMillis()
             fun stage(name: String, from: Float, to: Float) = { done: Int, total: Int ->
                 progress.value = Progress(name, from + (to - from) * done / total)
             }
-
-            when (engine) {
-                EngineType.HIGH_QUALITY -> {
-                    // 3a) Dedicated vocal model → clean vocals + instrumental.
-                    val vocals = File(dir, "vocals.full.tmp").also { scratch += it }
-                    val instrumental = File(dir, "instrumental.tmp").also { scratch += it }
-                    progress.value = Progress("Isolando a voz", 0.14f)
-                    OnnxSpectrogramModel(env, container.models.file(Mdx.VOCALS.first), threads, Mdx.VOCALS.second).use { model ->
-                        transform(listOf(mix), listOf(vocals, instrumental)) { (src), sinks ->
-                            MdxSeparator(Mdx.VOCALS.second).run(
-                                src, model, sinks[0], sinks[1], denoise = true,
-                                onProgress = stage("Isolando a voz", 0.14f, 0.34f), isCancelled = { isStopped },
-                            )
-                        }
-                    }
-
-                    // 3b) HT-Demucs on the instrumental only → instruments without vocal bleed.
-                    progress.value = Progress("Separando instrumentos", 0.34f)
-                    val demucsFiles = Demucs.OUTPUT_ORDER.map { it?.let(::tmp) }
-                    OnnxWaveformModel(env, container.models.file(Demucs.SPEC), threads, Demucs.SEGMENT, Demucs.OUTPUT_ORDER.size).use { model ->
-                        transform(listOf(instrumental), demucsFiles) { (src), sinks ->
-                            ChunkedWaveformSeparator(model.segment, Demucs.OUTPUT_ORDER.size).run(
-                                src, model, sinks, stage("Separando instrumentos", 0.34f, 0.80f), isCancelled = { isStopped },
-                            )
-                        }
-                    }
-
-                    // 3c) Karaoke model on the vocals → lead vs backing.
-                    progress.value = Progress("Separando voz principal e vozes de apoio", 0.80f)
-                    val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
-                    val lead = File(dir, "lead.tmp").also { scratch += it }
-                    var energies = 0.0 to 0.0
-                    OnnxSpectrogramModel(env, container.models.file(Mdx.KARAOKE.first), threads, Mdx.KARAOKE.second).use { model ->
-                        transform(listOf(vocals), listOf(nonLead, lead)) { (src), sinks ->
-                            val meterBacking = MeteringSink(sinks[0])
-                            val meterLead = MeteringSink(sinks[1])
-                            MdxSeparator(Mdx.KARAOKE.second).run(
-                                src, model, meterBacking, meterLead, denoise = false,
-                                onProgress = stage("Separando voz principal e vozes de apoio", 0.80f, 0.98f), isCancelled = { isStopped },
-                            )
-                            energies = meterBacking.energy to meterLead.energy
-                        }
-                    }
-                    // The lead singer is almost always the louder part; if the model's output is clearly
-                    // the louder one, its semantics are the other way round for this song: swap.
-                    val swapped = energies.first > energies.second * 1.5
-                    outputs[Stem.LEAD_VOCALS] = if (swapped) nonLead else lead
-                    outputs[Stem.BACKING_VOCALS] = if (swapped) lead else nonLead
+            /** Moves finished temp files into place so the mixer can already play them. */
+            suspend fun publish(files: Map<Stem, File>) {
+                for ((stem, file) in files) {
+                    val target = repository.stemFile(id, stem)
+                    target.delete()
+                    check(file.renameTo(target)) { "Falha ao salvar ${stem.label}" }
                 }
-                EngineType.FAST -> {
-                    val estimators = createSpleeterEstimators(env, threads) { progress.value = Progress("Baixando IA de alta precisão", 0.10f + it * 0.04f) }
-                    try {
-                        val files = ModelVariant.SPLEETER_STEMS.map(::tmp)
-                        transform(listOf(mix), files) { (src), sinks ->
-                            SeparationEngine().run(src, estimators, sinks, stage("Separando instrumentos", 0.14f, 0.98f), isCancelled = { isStopped })
-                        }
-                    } finally {
-                        estimators.forEach { it.close() }
+                dao.setPlayable(id, true)
+            }
+            val heavy = engine != EngineType.FAST
+            val vocalsEnd = if (engine == EngineType.HIGH_QUALITY) 0.40f else 0.75f
+            val karaokeEnd = if (engine == EngineType.HIGH_QUALITY) 0.55f else 0.98f
+
+            if (heavy) {
+                // 3a) Dedicated vocal model → clean vocals + instrumental (published right away).
+                val vocals = File(dir, "vocals.wav.tmp").also { scratch += it }
+                val instrumental = File(dir, "instrumental.wav.tmp").also { scratch += it }
+                progress.value = Progress("Isolando a voz", 0.14f)
+                OnnxSpectrogramModel(env, container.models.file(Mdx.VOCALS.first), threads, Mdx.VOCALS.second).use { model ->
+                    transform(listOf(mix), listOf(vocals, instrumental)) { (src), sinks ->
+                        MdxSeparator(Mdx.VOCALS.second).run(
+                            src, model, sinks[0], sinks[1], denoise = false,
+                            onProgress = stage("Isolando a voz", 0.14f, vocalsEnd), isCancelled = { isStopped },
+                        )
                     }
+                }
+                publish(mapOf(Stem.VOCALS to vocals, Stem.INSTRUMENTAL to instrumental))
+
+                // 3b) Karaoke model on the vocals → lead vs backing.
+                progress.value = Progress("Separando voz principal e vozes de apoio", vocalsEnd)
+                val nonLead = File(dir, "nonlead.tmp").also { scratch += it }
+                val lead = File(dir, "lead.tmp").also { scratch += it }
+                var energies = 0.0 to 0.0
+                OnnxSpectrogramModel(env, container.models.file(Mdx.KARAOKE.first), threads, Mdx.KARAOKE.second).use { model ->
+                    transform(listOf(repository.stemFile(id, Stem.VOCALS)), listOf(nonLead, lead)) { (src), sinks ->
+                        val meterBacking = MeteringSink(sinks[0])
+                        val meterLead = MeteringSink(sinks[1])
+                        MdxSeparator(Mdx.KARAOKE.second).run(
+                            src, model, meterBacking, meterLead, denoise = false,
+                            onProgress = stage("Separando voz principal e vozes de apoio", vocalsEnd, karaokeEnd),
+                            isCancelled = { isStopped },
+                        )
+                        energies = meterBacking.energy to meterLead.energy
+                    }
+                }
+                // The lead singer is almost always the louder part; if the model's output is clearly
+                // the louder one, its semantics are the other way round for this song: swap.
+                val swapped = energies.first > energies.second * 1.5
+                publish(
+                    mapOf(
+                        Stem.LEAD_VOCALS to if (swapped) nonLead else lead,
+                        Stem.BACKING_VOCALS to if (swapped) lead else nonLead,
+                    ),
+                )
+                repository.stemFile(id, Stem.VOCALS).delete()
+            }
+
+            if (engine == EngineType.HIGH_QUALITY) {
+                // 3c) HT-Demucs on the instrumental only → instruments without vocal bleed. Slowest step, so last.
+                progress.value = Progress("Separando instrumentos", karaokeEnd)
+                val outputs = Demucs.OUTPUT_ORDER.map { stem -> stem?.let { File(dir, "${it.id}.wav.tmp").also { f -> scratch += f } } }
+                OnnxWaveformModel(env, container.models.file(Demucs.SPEC), threads, Demucs.SEGMENT, Demucs.OUTPUT_ORDER.size).use { model ->
+                    transform(listOf(repository.stemFile(id, Stem.INSTRUMENTAL)), outputs) { (src), sinks ->
+                        ChunkedWaveformSeparator(model.segment, Demucs.OUTPUT_ORDER.size, overlap = 0.1f).run(
+                            src, model, sinks, stage("Separando instrumentos", karaokeEnd, 0.98f), isCancelled = { isStopped },
+                        )
+                    }
+                }
+                publish(Demucs.OUTPUT_ORDER.zip(outputs).mapNotNull { (stem, f) -> if (stem != null && f != null) stem to f else null }.toMap())
+            }
+
+            if (engine == EngineType.FAST) {
+                val estimators = createSpleeterEstimators(env, threads) { progress.value = Progress("Baixando IA de alta precisão", 0.10f + it * 0.04f) }
+                try {
+                    val files = ModelVariant.SPLEETER_STEMS.map { File(dir, "${it.id}.wav.tmp").also { f -> scratch += f } }
+                    transform(listOf(mix), files) { (src), sinks ->
+                        SeparationEngine().run(src, estimators, sinks, stage("Separando instrumentos", 0.14f, 0.98f), isCancelled = { isStopped })
+                    }
+                    publish(ModelVariant.SPLEETER_STEMS.zip(files).toMap())
+                } finally {
+                    estimators.forEach { it.close() }
                 }
             }
 
             // 4) Key detection on what is left without the voice (falls back to the full mix).
             progress.value = Progress("Detectando o tom", 0.99f)
-            val keySource = File(dir, "instrumental.tmp").takeIf { it.exists() } ?: mix
+            val keySource = repository.stemFile(id, Stem.INSTRUMENTAL).takeIf { it.exists() } ?: mix
             withContext(Dispatchers.Default) {
                 runCatching {
                     WavReader(keySource).use { KeyDetector.detect(WavStereoSource(it)).key }
                 }.onSuccess { dao.setKey(id, it.root, it.minor) }
             }
 
-            // 5) Publish.
-            for ((stem, file) in outputs) {
-                val target = repository.stemFile(id, stem)
-                target.delete()
-                check(file.renameTo(target)) { "Falha ao salvar ${stem.label}" }
-            }
+            // 5) In the full mode the instrumental only served as Demucs input.
+            if (engine == EngineType.HIGH_QUALITY) repository.stemFile(id, Stem.INSTRUMENTAL).delete()
             repository.sourceFile(id).delete()
         } finally {
             reporter.cancel()
@@ -304,6 +324,19 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 container.models.deleteSpleeter(ModelVariant.FP16)
             }
         }
+    }
+
+    /** Wall-clock start of the actual separation (after model downloads), for the speed estimate. */
+    private var processingStarted = 0L
+
+    /** Remembers how fast this phone separates (exponential moving average), for import-time estimates. */
+    private suspend fun recordSpeed(id: String, engine: EngineType) {
+        val duration = dao.get(id)?.durationMs ?: return
+        if (duration < 10_000 || processingStarted == 0L) return
+        val factor = (System.currentTimeMillis() - processingStarted).toFloat() / duration
+        val key = speedKey(engine)
+        val old = prefs.getFloat(key, -1f)
+        prefs.edit().putFloat(key, if (old < 0f) factor else old * 0.6f + factor * 0.4f).apply()
     }
 
     private object NullSink : StereoSink {
@@ -391,6 +424,8 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
 
     companion object {
         const val KEY_SONG_ID = "songId"
+        const val PREFS = "engine"
+        fun speedKey(engine: EngineType) = "speed-${engine.name}"
         const val TAG = "separation"
         const val SAMPLE_RATE = 44_100
         private const val CHANNEL_ID = "separation"
