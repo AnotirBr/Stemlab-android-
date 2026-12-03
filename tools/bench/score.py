@@ -20,7 +20,7 @@ def sdr(ref, est):
 
 
 rows = {}
-for track in sorted(os.listdir(out)):
+for track in sorted(t for t in os.listdir(out) if not t.startswith("_")):
     r, e = os.path.join(data, track), os.path.join(out, track)
     if not os.path.exists(f"{e}/vocals.wav"):
         continue
@@ -32,8 +32,6 @@ for track in sorted(os.listdir(out)):
         "drums   Demucs on instrumental": (ref["drums"], ["drums"]),
         "bass    Demucs on instrumental": (ref["bass"], ["bass"]),
         "other   Demucs on instrumental": (ref["other"], ["other", "guitar", "piano"]),
-        "PAR2 vocals (2 chunks in flight)": (ref["vocals"], ["p2_vocals"]),
-        "PAR2 drums": (ref["drums"], ["p2_drums"]),
     }
     scores = {}
     for label, (reference, names) in candidates.items():

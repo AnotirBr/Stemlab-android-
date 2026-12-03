@@ -16,3 +16,8 @@ for t in tracks[:count]:
     for k in ["vocals", "drums", "bass", "other", "accompaniment"]:
         sf.write(f"{d}/{k}.wav", t.targets[k].audio, 44100, subtype="PCM_16")
     print("prepared", d, t.audio.shape)
+
+# One longer track (all excerpts back to back) for timing chunk-level parallelism.
+long_dir = os.path.join(out, "_long")
+os.makedirs(long_dir, exist_ok=True)
+sf.write(f"{long_dir}/mixture.wav", np.concatenate([t.audio for t in tracks[:count]]), 44100, subtype="PCM_16")

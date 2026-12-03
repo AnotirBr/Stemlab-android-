@@ -55,7 +55,7 @@ fun main(args: Array<String>) {
 
     val totals = LinkedHashMap<String, Long>()
     var audioMs = 0L
-    for (track in data.listFiles()!!.filter { File(it, "mixture.wav").exists() }.sortedBy { it.name }) {
+    for (track in data.listFiles()!!.filter { File(it, "mixture.wav").exists() && !it.name.startsWith("_") }.sortedBy { it.name }) {
         val out = File(outRoot, track.name).apply { mkdirs() }
         val mixture = File(track, "mixture.wav")
         val durationMs = WavReader(mixture).use { it.frameCount * 1000 / it.sampleRate }
@@ -75,25 +75,9 @@ fun main(args: Array<String>) {
         timed("demucs_on_instrumental") {
             demucs { m -> demucsRun(m, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "$it.wav") }) }
         }
-        // Same stages with two chunks in flight on half the threads each (same output, less wall time).
-        val half = OrtConfig(maxOf(1, threads / 2))
-        timed("vocft_parallel2") {
-            OnnxSpectrogramModel(env, vocFtFile, half, MdxConfig.VOC_FT).use { m ->
-                mdx(m, MdxConfig.VOC_FT, mixture, File(out, "p2_vocals.wav"), File(out, "p2_accompaniment.wav"), denoise = false, parallelism = 2)
-            }
-        }
-        timed("karaoke_parallel2") {
-            OnnxSpectrogramModel(env, karaFile, half, MdxConfig.KARAOKE_2).use { m ->
-                mdx(m, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "p2_nonlead.wav"), File(out, "p2_lead.wav"), denoise = false, parallelism = 2)
-            }
-        }
-        timed("demucs_parallel2") {
-            OnnxWaveformModel(env, demucsFile, half, 343_980, 6).use { m ->
-                demucsRun(m, File(out, "accompaniment.wav"), listOf("drums", "bass", "other", "vocres", "guitar", "piano").map { File(out, "p2_$it.wav") }, parallelism = 2)
-            }
-        }
         if (full) timed("harmony") { harmonyMetrics(track, out) }
     }
+    if (full) longTiming(env, threads, File(data, "_long"), File(outRoot, "_long").apply { mkdirs() }, vocFtFile, karaFile, demucsFile)
     println("BENCH total_audio_ms=$audioMs")
     for ((k, v) in totals) println("BENCH total stage=$k ms=$v rtf=${"%.3f".format(v.toDouble() / audioMs)}")
 }
@@ -117,6 +101,35 @@ private fun demucsRun(model: OnnxWaveformModel, input: File, outputs: List<File>
         } finally {
             writers.forEach { it.close() }
         }
+    }
+}
+
+/**
+ * Wall-clock comparison on a longer track (several chunks), all on the same machine:
+ * sequential full-thread runs vs two chunks in flight vs karaoke ‖ Demucs at the same time.
+ */
+private fun longTiming(env: OrtEnvironment, threads: Int, dir: File, out: File, vocFt: File, kara: File, demucs: File) {
+    val mixture = File(dir, "mixture.wav")
+    if (!mixture.exists()) return
+    val durationMs = WavReader(mixture).use { it.frameCount * 1000 / it.sampleRate }
+    val full = OrtConfig(threads)
+    val half = OrtConfig(maxOf(1, threads / 2))
+    fun t(label: String, block: () -> Unit) {
+        val t0 = System.nanoTime(); block()
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        println("BENCH long durationMs=$durationMs [$label] ms=$ms rtf=${"%.3f".format(ms.toDouble() / durationMs)}")
+    }
+    val stems = listOf("drums", "bass", "other", "vocres", "guitar", "piano")
+    t("vocft p1 threads=$threads") { OnnxSpectrogramModel(env, vocFt, full, MdxConfig.VOC_FT).use { mdx(it, MdxConfig.VOC_FT, mixture, File(out, "vocals.wav"), File(out, "inst.wav"), false) } }
+    t("vocft p2 threads=${half.threads}x2") { OnnxSpectrogramModel(env, vocFt, half, MdxConfig.VOC_FT).use { mdx(it, MdxConfig.VOC_FT, mixture, File(out, "v2.wav"), File(out, "i2.wav"), false, parallelism = 2) } }
+    t("karaoke p1") { OnnxSpectrogramModel(env, kara, full, MdxConfig.KARAOKE_2).use { mdx(it, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nl.wav"), File(out, "ld.wav"), false) } }
+    t("karaoke p2") { OnnxSpectrogramModel(env, kara, half, MdxConfig.KARAOKE_2).use { mdx(it, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nl2.wav"), File(out, "ld2.wav"), false, parallelism = 2) } }
+    t("demucs p1") { OnnxWaveformModel(env, demucs, full, 343_980, 6).use { demucsRun(it, File(out, "inst.wav"), stems.map { s -> File(out, "d1_$s.wav") }) } }
+    t("demucs p2") { OnnxWaveformModel(env, demucs, half, 343_980, 6).use { demucsRun(it, File(out, "inst.wav"), stems.map { s -> File(out, "d2_$s.wav") }, parallelism = 2) } }
+    t("karaoke || demucs (half threads each)") {
+        val k = Thread { OnnxSpectrogramModel(env, kara, half, MdxConfig.KARAOKE_2).use { mdx(it, MdxConfig.KARAOKE_2, File(out, "vocals.wav"), File(out, "nl3.wav"), File(out, "ld3.wav"), false) } }
+        val d = Thread { OnnxWaveformModel(env, demucs, half, 343_980, 6).use { demucsRun(it, File(out, "inst.wav"), stems.map { s -> File(out, "d3_$s.wav") }) } }
+        k.start(); d.start(); k.join(); d.join()
     }
 }
 
